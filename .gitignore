@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Runtime cache, SQLite databases & logs
+/cache/
+/logs/
+*.db
+*.db-shm
+*.db-wal
+*.log
+*_err.txt
+
+# Local test cards & internal notes
+Lazy.png
+HANDOFF.md
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,3128 @@
+//! Main eframe application & modern minimal Koikatsu-inspired UI.
+
+use crate::backend::{build_request, find_project_paths, BackendMsg, BackendWorker};
+use crate::card::{
+    load_card, peek_card_meta, KoikatsuCard, BODY_SHAPE_NAMES, CLOTH_SLOT_NAMES,
+    COORDINATE_NAMES, FACE_SHAPE_NAMES,
+};
+use crate::db::{
+    list_direct_subfolders, CardDatabase, CardEntry, CardFilterSpec, FilterState, FolderTile,
+};
+use crate::procedural::{build_floor_disc, build_procedural_character};
+use crate::renderer::{CameraState, SceneRenderer};
+use crate::rig::{DynamicBoneSolver, PoseParams, RigAssets};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
+use glam::Vec3;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+
+#[derive(PartialEq, Clone, Copy)]
+enum NavTab {
+    Cards,
+    Face,
+    Body,
+    Hair,
+    Outfit,
+    Info,
+    Settings,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum BgMode {
+    Image,
+    Static,
+}
+
+struct CardTagEditorState {
+    card_path: PathBuf,
+    card_name: String,
+    rel_dir: String,
+    alias_input: String,
+    new_tag_input: String,
+}
+
+pub struct KoiRustsuApp {
+    renderer: SceneRenderer,
+    camera: CameraState,
+    camera_presets: [CameraState; 5],
+    active_cam_preset: Option<usize>,
+
+    // Current card & assets
+    card: KoikatsuCard,
+    loaded_card: KoikatsuCard,
+    me_tex_paths: HashMap<i32, String>,
+    loaded_me_tex_paths: HashMap<i32, String>,
+    rig: Option<RigAssets>,
+    base_rig_cache: Option<Arc<crate::rig::BaseRigAssets>>,
+    part_cache: HashMap<String, Arc<crate::rig::LoadedPart>>,
+    backend: BackendWorker,
+    request_seq: u64,
+    is_loading_assets: bool,
+    backend_status: String,
+    mesh_dirty: bool,
+
+    // Paths
+    abdata_dir: PathBuf,
+    python_exe: String,
+    script_path: PathBuf,
+    cache_dir: PathBuf,
+
+    // Card browser & SQLite index
+    card_db: Option<Arc<CardDatabase>>,
+    card_folders: Vec<(String, PathBuf)>,
+    selected_folder: usize,
+    current_subpath: String,
+    cards: Vec<CardEntry>,
+    card_thumbs: HashMap<PathBuf, egui::TextureHandle>,
+    card_search: String,
+    show_card_filters: bool,
+    filter_show_folders: bool,
+    filter_show_nested_cards: bool,
+    tag_filters: HashMap<String, FilterState>,
+    folder_filters: HashMap<String, FilterState>,
+    all_known_tags: Vec<String>,
+    tag_editor: Option<CardTagEditorState>,
+    quick_tag_input: String,
+    card_scan_seq: u64,
+    card_scanning: bool,
+    card_scan_rx: Option<mpsc::Receiver<(u64, Vec<CardEntry>, Vec<String>)>>,
+
+    // Backgrounds
+    bg_mode: BgMode,
+    bg_paths: Vec<PathBuf>,
+    bg_index: usize,
+    bg_tex_cache: HashMap<PathBuf, egui::TextureHandle>,
+    static_bg_color: [f32; 3],
+
+    // UI state
+    active_tab: NavTab,
+    left_panel_open: bool,
+    right_panel_open: bool,
+
+    // Koikatsu Control Panel state
+    coord_idx: usize,
+    loaded_coord_idx: usize,
+    reset_outfit_on_card_switch: bool,
+    clothes_state: [u8; 9], // per-slot: 0=On, 1=Shift, 2=Hang, 3=Off
+    body_visible: bool,
+    show_cloth_state_menu: bool,
+    show_camera_presets: bool,
+    shoes_type: u8,       // 0=Indoors, 1=Outdoors
+    show_acc_main: bool,
+    show_acc_sub: bool,
+    eyebrow_ptn: i32,
+    eyes_ptn: i32,
+    eye_open: f32,
+    auto_blink: bool,
+    mouth_ptn: i32,
+    mouth_open: f32,
+    gaze_mode: usize, // 0=Camera, 1=Front, 2=Left, 3=Right
+    head_dir_mode: usize, // 0=Front, 1=Camera, 2=Left, 3=Right
+    pose_idx: usize,  // 0=Standard, 1=Idle, 2=Hands on Hips, 3=Cute Tilt, 4=T-Pose
+    animate_pose: bool,
+    enable_breast_physics: bool,
+    enable_hair_physics: bool,
+    pushup_ui_is_top: bool,
+
+    // Lighting & shader (Koikatsu Light Settings)
+    light_xy: [f32; 2],
+    shadow_type: usize,     // 0..6 (4 = Deep & Smooth)
+    shadow_density: f32,    // 0..100 (74 default)
+    outline_density: f32,   // 0..100 (100 default)
+    outline_thickness: f32, // 0..100 (31 default)
+    rim_strength: f32,
+    start_time: std::time::Instant,
+    last_frame_t: f32,
+    db_solver: DynamicBoneSolver,
+    char_head_y: f32,
+    char_height_ratio: f32,
+    pending_audit_warnings: Option<Vec<String>>,
+    console_open: bool,
+    console_filter: String,
+    console_min_level: u8,
+    console_auto_scroll: bool,
+    console_copied_until: f32,
+}
+
+fn feather_icon<'a>(src: egui::ImageSource<'a>, size: f32, tint: Color32) -> egui::Image<'a> {
+    egui::Image::new(src)
+        .fit_to_exact_size(Vec2::splat(size))
+        .tint(tint)
+}
+
+impl KoiRustsuApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        Self::apply_modern_theme(&cc.egui_ctx);
+
+        let render_state = cc
+            .wgpu_render_state
+            .as_ref()
+            .expect("wgpu render state required");
+        let (script_path, cache_dir) = find_project_paths();
+        let logs_dir = cache_dir
+            .parent()
+            .map(|p| p.join("logs"))
+            .unwrap_or_else(|| PathBuf::from("logs"));
+        let log_file = crate::logger::init(&logs_dir);
+        let default_abdata = PathBuf::from(r"E:\koikatsu\abdata");
+        crate::logger::info(
+            "app",
+            format!(
+                "start log={} abdata={} (exists={})",
+                log_file.display(),
+                default_abdata.display(),
+                default_abdata.exists()
+            ),
+        );
+        let renderer = SceneRenderer::new(render_state, &cache_dir);
+        let mut card_folders = Vec::new();
+        let ws_dir = PathBuf::from(r"c:\HDD\code\gemini antigrav\koikatsu\koiRUSTsu");
+        if ws_dir.exists() {
+            card_folders.push(("Workspace".to_string(), ws_dir.clone()));
+        } else if let Ok(cwd) = std::env::current_dir() {
+            card_folders.push(("Current".to_string(), cwd));
+        }
+        let kk_female = PathBuf::from(r"E:\koikatsu\UserData\chara\female");
+        if kk_female.exists() {
+            card_folders.push(("Female".to_string(), kk_female));
+        }
+
+        let card_db = CardDatabase::open(cache_dir.join("cards.db")).ok().map(Arc::new);
+        let all_known_tags = card_db
+            .as_ref()
+            .and_then(|db| db.list_all_tags().ok())
+            .unwrap_or_default();
+
+        // Scan backgrounds
+        let mut bg_paths = Vec::new();
+        let bg_dir = PathBuf::from(r"E:\koikatsu\UserData\bg");
+        if bg_dir.exists() {
+            if let Ok(entries) = std::fs::read_dir(&bg_dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("png")).unwrap_or(false) {
+                        bg_paths.push(p);
+                    }
+                }
+            }
+            bg_paths.sort();
+        }
+
+        let presets = [
+            CameraState {
+                target: Vec3::new(0.0, 1.32, 0.0),
+                yaw: 0.0,
+                pitch: 0.04,
+                distance: 1.05,
+                fov_deg: 30.0,
+            },
+            CameraState {
+                target: Vec3::new(0.0, 0.88, 0.0),
+                yaw: 0.0,
+                pitch: 0.06,
+                distance: 2.35,
+                fov_deg: 34.0,
+            },
+            CameraState {
+                target: Vec3::new(0.0, 1.48, 0.02),
+                yaw: 0.08,
+                pitch: 0.02,
+                distance: 0.55,
+                fov_deg: 28.0,
+            },
+            CameraState {
+                target: Vec3::new(0.0, 0.95, 0.0),
+                yaw: 0.65,
+                pitch: 0.10,
+                distance: 2.15,
+                fov_deg: 32.0,
+            },
+            CameraState {
+                target: Vec3::new(0.0, 0.95, 0.0),
+                yaw: std::f32::consts::PI,
+                pitch: 0.08,
+                distance: 2.15,
+                fov_deg: 32.0,
+            },
+        ];
+
+        // Load Lazy.png or first available card
+        let initial_card_path = ws_dir.join("Lazy.png");
+        let fallback_card = KoikatsuCard {
+            file_path: String::new(),
+            marker: "Procedural".into(),
+            version: "0.0.0".into(),
+            product_no: 100,
+            card_png_bytes: Vec::new(),
+            face_png_bytes: Vec::new(),
+            custom: Default::default(),
+            coordinates: vec![Default::default()],
+            parameter: Default::default(),
+            status: Default::default(),
+            uar_info: Vec::new(),
+            me_textures: HashMap::new(),
+            me_tex_props: Vec::new(),
+            me_float_props: Vec::new(),
+            me_color_props: Vec::new(),
+            me_renderer_props: Vec::new(),
+            me_shader_props: Vec::new(),
+            hair_acc_custom: HashMap::new(),
+            pushup: Default::default(),
+            kcox_overlays: HashMap::new(),
+            ksox_overlays: HashMap::new(),
+            ksox_coord_overlays: HashMap::new(),
+            kcox_cached_paths: HashMap::new(),
+            ksox_cached_paths: HashMap::new(),
+            ksox_coord_cached_paths: HashMap::new(),
+            abm_bone_data: HashMap::new(),
+        };
+
+        let mut card = if initial_card_path.exists() {
+            match load_card(&initial_card_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    crate::logger::error(
+                        "card",
+                        format!("initial card load failed ({}): {e}", initial_card_path.display()),
+                    );
+                    fallback_card
+                }
+            }
+        } else {
+            fallback_card
+        };
+
+        let python_exe = "python".to_string();
+        let backend = BackendWorker::spawn(
+            python_exe.clone(),
+            script_path.clone(),
+            default_abdata.clone(),
+            cache_dir.clone(),
+        );
+
+        let init_coord = card.status.coordinate_type.min(6);
+        let init_pushup_top = card.pushup.top.get(&init_coord).map(|c| c.enabled).unwrap_or(false)
+            && !card.pushup.bra.get(&init_coord).map(|c| c.enabled).unwrap_or(false);
+        let init_me_tex = card.ensure_me_textures_cached(&cache_dir);
+        let mut app = Self {
+            renderer,
+            camera: CameraState {
+                target: presets[1].target,
+                yaw: presets[1].yaw,
+                pitch: presets[1].pitch,
+                distance: presets[1].distance,
+                fov_deg: presets[1].fov_deg,
+            },
+            camera_presets: presets,
+            active_cam_preset: Some(1),
+            coord_idx: init_coord,
+            loaded_coord_idx: init_coord,
+            reset_outfit_on_card_switch: true,
+            shoes_type: card.status.shoes_type,
+            eyebrow_ptn: card.status.eyebrow_ptn,
+            eyes_ptn: card.status.eyes_ptn,
+            eye_open: card.status.eyes_open_max.clamp(0.1, 1.0),
+            auto_blink: card.status.eyes_blink,
+            mouth_ptn: card.status.mouth_ptn,
+            mouth_open: card.status.mouth_open_max,
+            me_tex_paths: init_me_tex.clone(),
+            loaded_me_tex_paths: init_me_tex,
+            loaded_card: card.clone(),
+            card,
+            rig: None,
+            base_rig_cache: None,
+            part_cache: HashMap::new(),
+            backend,
+            request_seq: 0,
+            is_loading_assets: false,
+            backend_status: "Procedural Preview".into(),
+            mesh_dirty: true,
+            abdata_dir: default_abdata,
+            python_exe,
+            script_path,
+            cache_dir,
+            card_db,
+            card_folders,
+            selected_folder: 0,
+            current_subpath: String::new(),
+            cards: Vec::new(),
+            card_thumbs: HashMap::new(),
+            card_search: String::new(),
+            show_card_filters: false,
+            filter_show_folders: true,
+            filter_show_nested_cards: false,
+            tag_filters: HashMap::new(),
+            folder_filters: HashMap::new(),
+            all_known_tags,
+            tag_editor: None,
+            quick_tag_input: String::new(),
+            card_scan_seq: 0,
+            card_scanning: false,
+            card_scan_rx: None,
+            bg_mode: if bg_paths.is_empty() { BgMode::Static } else { BgMode::Image },
+            bg_paths,
+            bg_index: 0,
+            bg_tex_cache: HashMap::new(),
+            static_bg_color: [0.10, 0.12, 0.17],
+            active_tab: NavTab::Cards,
+            left_panel_open: true,
+            right_panel_open: true,
+            clothes_state: [0; 9],
+            body_visible: true,
+            show_cloth_state_menu: true,
+            show_camera_presets: false,
+            show_acc_main: true,
+            show_acc_sub: true,
+            gaze_mode: 0,
+            head_dir_mode: 0,
+            pose_idx: 0,
+            animate_pose: true,
+            enable_breast_physics: true,
+            enable_hair_physics: true,
+            pushup_ui_is_top: init_pushup_top,
+            light_xy: [0.60, 0.25],
+            shadow_type: 4,
+            shadow_density: 74.0,
+            outline_density: 100.0,
+            outline_thickness: 31.0,
+            rim_strength: 0.55,
+            start_time: std::time::Instant::now(),
+            last_frame_t: 0.0,
+            db_solver: DynamicBoneSolver::default(),
+            char_head_y: 1.48,
+            char_height_ratio: 1.0,
+            pending_audit_warnings: None,
+            console_open: false,
+            console_filter: String::new(),
+            console_min_level: 0,
+            console_auto_scroll: true,
+            console_copied_until: 0.0,
+        };
+
+        app.scan_selected_folder();
+        app.trigger_backend_extract();
+        app
+    }
+
+    fn apply_modern_theme(ctx: &egui::Context) {
+        let mut fonts = egui::FontDefinitions::default();
+        for cjk_path in [
+            r"C:\Windows\Fonts\YuGothR.ttc",
+            r"C:\Windows\Fonts\msgothic.ttc",
+            r"C:\Windows\Fonts\meiryo.ttc",
+            r"C:\Windows\Fonts\msyh.ttc",
+        ] {
+            if let Ok(bytes) = std::fs::read(cjk_path) {
+                fonts.font_data.insert(
+                    "cjk_fallback".to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                );
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .push("cjk_fallback".to_owned());
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push("cjk_fallback".to_owned());
+                break;
+            }
+        }
+        ctx.set_fonts(fonts);
+
+        let mut style = (*ctx.style()).clone();
+        style.visuals = egui::Visuals::dark();
+        style.visuals.panel_fill = Color32::from_rgba_unmultiplied(18, 21, 30, 240);
+        style.visuals.window_fill = Color32::from_rgba_unmultiplied(22, 25, 36, 248);
+        style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 32, 46);
+        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(212, 218, 232));
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 39, 56);
+        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(225, 230, 242));
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 55, 78);
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(255, 95, 158));
+        style.visuals.widgets.active.bg_fill = Color32::from_rgb(255, 95, 158);
+        style.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 95, 158, 180);
+        style.visuals.selection.stroke = Stroke::new(1.2, Color32::from_rgb(255, 140, 188));
+        for cr in [
+            &mut style.visuals.widgets.noninteractive.corner_radius,
+            &mut style.visuals.widgets.inactive.corner_radius,
+            &mut style.visuals.widgets.hovered.corner_radius,
+            &mut style.visuals.widgets.active.corner_radius,
+        ] {
+            *cr = CornerRadius::same(7);
+        }
+        style.spacing.item_spacing = Vec2::new(7.0, 6.0);
+        style.spacing.button_padding = Vec2::new(9.0, 5.0);
+        ctx.set_style(style);
+    }
+
+    fn collect_pngs_recursive(root: &Path, out: &mut Vec<PathBuf>) {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("png"))
+                        .unwrap_or(false)
+                {
+                    out.push(p);
+                }
+            }
+        }
+        out.sort();
+    }
+
+    fn scan_selected_folder(&mut self) {
+        self.cards.clear();
+        self.card_thumbs.clear();
+        let Some((_, dir)) = self.card_folders.get(self.selected_folder) else {
+            self.card_scanning = false;
+            return;
+        };
+        let dir = dir.clone();
+        if let Some(db) = &self.card_db {
+            if let Ok(cached) = db.load_folder_cached(&dir) {
+                self.cards = cached;
+            }
+            if let Ok(tags) = db.list_all_tags() {
+                self.all_known_tags = tags;
+            }
+        }
+        self.card_scan_seq = self.card_scan_seq.wrapping_add(1);
+        let seq = self.card_scan_seq;
+        let (tx, rx) = mpsc::channel();
+        self.card_scan_rx = Some(rx);
+        self.card_scanning = true;
+        let db_opt = self.card_db.clone();
+
+        std::thread::spawn(move || {
+            if let Some(db) = db_opt {
+                if let Ok(entries) = db.sync_and_load_folder(&dir, 5000) {
+                    let tags = db.list_all_tags().unwrap_or_default();
+                    let _ = tx.send((seq, entries, tags));
+                    return;
+                }
+            }
+            let mut paths = Vec::new();
+            Self::collect_pngs_recursive(&dir, &mut paths);
+            let mut out = Vec::with_capacity(paths.len().min(3000));
+            for p in paths.into_iter().take(3000) {
+                if let Some(s) = peek_card_meta(&p) {
+                    let rel_dir = p
+                        .parent()
+                        .and_then(|par| par.strip_prefix(&dir).ok())
+                        .map(|rp| {
+                            rp.components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .filter(|x| !x.is_empty() && x != ".")
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        })
+                        .unwrap_or_default();
+                    let dir_parts = rel_dir
+                        .split('/')
+                        .filter(|x| !x.is_empty())
+                        .map(|x| x.to_string())
+                        .collect();
+                    out.push(CardEntry {
+                        path_key: CardDatabase::normalize_path_key(&p),
+                        path: p,
+                        rel_dir,
+                        dir_parts,
+                        name: s.name,
+                        alias: String::new(),
+                        nickname: s.nickname,
+                        traits: s.traits,
+                        user_tags: Vec::new(),
+                        thumb_png: s.thumb_png,
+                    });
+                }
+            }
+            let _ = tx.send((seq, out, Vec::new()));
+        });
+    }
+
+    fn poll_card_scan(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.card_scan_rx else {
+            return;
+        };
+        if let Ok((seq, entries, tags)) = rx.try_recv() {
+            if seq == self.card_scan_seq {
+                self.cards = entries;
+                if !tags.is_empty() {
+                    self.all_known_tags = tags;
+                }
+                self.card_scanning = false;
+                self.card_scan_rx = None;
+                ctx.request_repaint();
+            }
+        } else if self.card_scanning {
+            ctx.request_repaint();
+        }
+    }
+
+    fn set_card_alias(&mut self, card_path: &Path, alias: &str) {
+        let trimmed = alias.trim().to_string();
+        if let Some(db) = &self.card_db {
+            let _ = db.set_alias(card_path, &trimmed);
+        }
+        let key = CardDatabase::normalize_path_key(card_path);
+        for c in &mut self.cards {
+            if c.path_key == key {
+                c.alias = trimmed.clone();
+            }
+        }
+    }
+
+    fn add_card_tag(&mut self, card_path: &Path, tag: &str) {
+        let clean = tag.trim().trim_start_matches('#').trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(db) = &self.card_db {
+            let _ = db.add_tag(card_path, &clean);
+            if let Ok(tags) = db.list_all_tags() {
+                self.all_known_tags = tags;
+            }
+        }
+        let key = CardDatabase::normalize_path_key(card_path);
+        for c in &mut self.cards {
+            if c.path_key == key && !c.user_tags.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
+                c.user_tags.push(clean.clone());
+                c.user_tags.sort_by_key(|t| t.to_ascii_lowercase());
+            }
+        }
+    }
+
+    fn remove_card_tag(&mut self, card_path: &Path, tag: &str) {
+        if let Some(db) = &self.card_db {
+            let _ = db.remove_tag(card_path, tag);
+            if let Ok(tags) = db.list_all_tags() {
+                self.all_known_tags = tags;
+            }
+        }
+        let key = CardDatabase::normalize_path_key(card_path);
+        for c in &mut self.cards {
+            if c.path_key == key {
+                c.user_tags.retain(|t| !t.eq_ignore_ascii_case(tag));
+            }
+        }
+    }
+
+    fn clear_card_tags(&mut self, card_path: &Path) {
+        if let Some(db) = &self.card_db {
+            let _ = db.clear_tags(card_path);
+            if let Ok(tags) = db.list_all_tags() {
+                self.all_known_tags = tags;
+            }
+        }
+        let key = CardDatabase::normalize_path_key(card_path);
+        for c in &mut self.cards {
+            if c.path_key == key {
+                c.user_tags.clear();
+            }
+        }
+    }
+
+    fn load_card_from_path(&mut self, path: &Path) {
+        match load_card(path) {
+            Ok(mut c) => {
+                if self.reset_outfit_on_card_switch {
+                    self.coord_idx = 0;
+                } else {
+                    self.coord_idx = self.coord_idx.min(c.coordinates.len().saturating_sub(1));
+                }
+                self.shoes_type = c.status.shoes_type;
+                self.eyebrow_ptn = c.status.eyebrow_ptn;
+                self.eyes_ptn = c.status.eyes_ptn;
+                self.eye_open = c.status.eyes_open_max.clamp(0.1, 1.0);
+                self.auto_blink = c.status.eyes_blink;
+                self.mouth_ptn = c.status.mouth_ptn;
+                self.mouth_open = c.status.mouth_open_max;
+                self.me_tex_paths = c.ensure_me_textures_cached(&self.cache_dir);
+                self.pushup_ui_is_top = c.pushup.top.get(&self.coord_idx).map(|x| x.enabled).unwrap_or(false)
+                    && !c.pushup.bra.get(&self.coord_idx).map(|x| x.enabled).unwrap_or(false);
+                self.card = c;
+                self.mesh_dirty = true;
+                self.trigger_backend_extract();
+            }
+            Err(e) => {
+                crate::logger::error("card", format!("load failed {}: {e}", path.display()));
+                self.backend_status = format!("Card Error: {e}");
+            }
+        }
+    }
+
+    fn trigger_backend_extract(&mut self) {
+        if !self.abdata_dir.exists() {
+            self.is_loading_assets = false;
+            self.loaded_card = self.card.clone();
+            self.loaded_coord_idx = self.coord_idx;
+            self.loaded_me_tex_paths = self.me_tex_paths.clone();
+            self.backend_status = "Procedural (no abdata)".into();
+            return;
+        }
+        self.request_seq += 1;
+        self.is_loading_assets = true;
+        self.backend_status = "Loading Koikatsu assets...".into();
+        let req = build_request(&self.card, self.coord_idx, self.request_seq);
+        self.backend.send(req);
+    }
+
+    fn poll_backend(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.backend.res_rx.try_recv() {
+            match m {
+                BackendMsg::Ready(resp) => {
+                    if resp.seq != 0 && resp.seq != self.request_seq {
+                        continue;
+                    }
+                    self.is_loading_assets = false;
+                    match RigAssets::load_from_response_cached(
+                        &resp,
+                        &mut self.base_rig_cache,
+                        &mut self.part_cache,
+                    ) {
+                        Ok(assets) => {
+                            self.loaded_card = self.card.clone();
+                            self.loaded_coord_idx = self.coord_idx;
+                            self.loaded_me_tex_paths = self.me_tex_paths.clone();
+                            self.db_solver.reset();
+                            let prev_ratio = self.char_height_ratio.max(0.1);
+                            let (head_y, height_ratio) = assets.estimate_character_metrics(&self.loaded_card, self.loaded_coord_idx);
+                            self.char_head_y = head_y;
+                            self.char_height_ratio = height_ratio;
+                            if let Some(p_idx) = self.active_cam_preset {
+                                let p = &self.camera_presets[p_idx];
+                                self.camera.target = Vec3::new(p.target.x, p.target.y * height_ratio, p.target.z * height_ratio);
+                                self.camera.distance = (p.distance * height_ratio).clamp(0.06, 8.0);
+                            } else if (height_ratio / prev_ratio - 1.0).abs() > 0.12 {
+                                let ratio = height_ratio / prev_ratio;
+                                self.camera.target.y *= ratio;
+                                self.camera.distance = (self.camera.distance * ratio).clamp(0.06, 8.0);
+                            }
+                            self.rig = Some(assets);
+                            self.pending_audit_warnings = Some(resp.warnings);
+                            self.backend_status = "Koikatsu abdata".into();
+                            self.mesh_dirty = true;
+                            ctx.request_repaint();
+                        }
+                        Err(e) => {
+                            crate::logger::error(
+                                "rig",
+                                format!("load_from_response failed for \"{}\": {e}", self.card.parameter.full_name()),
+                            );
+                            self.loaded_card = self.card.clone();
+                            self.loaded_coord_idx = self.coord_idx;
+                            self.loaded_me_tex_paths = self.me_tex_paths.clone();
+                            self.backend_status = format!("Asset load err: {e}");
+                            self.mesh_dirty = true;
+                        }
+                    }
+                }
+                BackendMsg::TextureReady { seq: _, key, path } => {
+                    if let Some(rig) = &mut self.rig {
+                        if let Some(p) = path {
+                            rig.face_textures.insert(key, p);
+                        } else {
+                            rig.face_textures.remove(&key);
+                        }
+                        self.mesh_dirty = true;
+                        ctx.request_repaint();
+                    }
+                }
+                BackendMsg::Error(e) => {
+                    crate::logger::error(
+                        "backend",
+                        format!("extract error for \"{}\": {e}", self.card.parameter.full_name()),
+                    );
+                    self.is_loading_assets = false;
+                    self.loaded_card = self.card.clone();
+                    self.loaded_coord_idx = self.coord_idx;
+                    self.loaded_me_tex_paths = self.me_tex_paths.clone();
+                    self.backend_status = format!("Fallback ({e})");
+                    self.mesh_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn compute_pose_params(&self, t: f32) -> PoseParams {
+        let mut eye_open = self.eye_open;
+        if self.auto_blink {
+            let phase = t % 3.8;
+            if phase > 3.62 {
+                let blink = ((phase - 3.62) / 0.09).min(1.0);
+                let b = if phase < 3.71 { 1.0 - blink } else { ((phase - 3.71) / 0.09).min(1.0) };
+                eye_open *= b;
+            }
+        }
+
+        let head_ref = Vec3::new(0.0, self.char_head_y, 0.0);
+        let to_cam = (self.camera.eye_pos() - head_ref).normalize_or_zero();
+        let raw_yaw_deg = to_cam.x.atan2(to_cam.z).to_degrees();
+        let raw_pitch_deg = -to_cam.y.clamp(-0.98, 0.98).asin().to_degrees();
+        let yaw_scale = if raw_yaw_deg.abs() > 105.0 {
+            ((180.0 - raw_yaw_deg.abs()) / 75.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let cam_yaw = (raw_yaw_deg * yaw_scale).clamp(-42.0, 42.0);
+        let cam_pitch = raw_pitch_deg.clamp(-24.0, 24.0);
+
+        let (head_yaw, head_pitch) = match self.head_dir_mode {
+            1 => (cam_yaw * 0.72, cam_pitch * 0.65),
+            2 => (-24.0, 0.0),
+            3 => (24.0, 0.0),
+            _ => (0.0, 0.0),
+        };
+
+        let (eye_look_yaw, eye_look_pitch) = match self.gaze_mode {
+            0 => (
+                (cam_yaw - head_yaw).clamp(-7.5, 7.5),
+                (cam_pitch - head_pitch).clamp(-5.5, 5.5),
+            ),
+            2 => (-7.5, 0.0),
+            3 => (7.5, 0.0),
+            _ => (0.0, 0.0),
+        };
+
+        PoseParams {
+            pose_idx: self.pose_idx,
+            animate: self.animate_pose,
+            enable_breast_physics: self.enable_breast_physics,
+            enable_hair_physics: self.enable_hair_physics,
+            time: t,
+            head_yaw,
+            head_pitch,
+            eye_look_yaw,
+            eye_look_pitch,
+            eye_open,
+            mouth_open: self.mouth_open,
+            eyebrow_ptn: self.eyebrow_ptn,
+            eyes_ptn: self.eyes_ptn,
+            mouth_ptn: self.mouth_ptn,
+        }
+    }
+
+    fn rebuild_scene_meshes(&mut self, t: f32) {
+        let dt = (t - self.last_frame_t).clamp(0.001, 0.0333);
+        self.last_frame_t = t;
+        let pose = self.compute_pose_params(t);
+        let mut submeshes = if let Some(rig) = &self.rig {
+            let sm = rig.build_render_meshes_with_solver(
+                &self.loaded_card,
+                self.loaded_coord_idx,
+                &self.clothes_state,
+                self.body_visible,
+                self.shoes_type,
+                self.show_acc_main,
+                self.show_acc_sub,
+                &pose,
+                &self.loaded_me_tex_paths,
+                dt,
+                &mut self.db_solver,
+            );
+            if let Some(warns) = self.pending_audit_warnings.take() {
+                rig.audit_loaded_character(&self.loaded_card, self.loaded_coord_idx, &warns, &sm);
+            }
+            sm
+        } else {
+            build_procedural_character(
+                &self.card,
+                self.coord_idx,
+                &self.clothes_state,
+                self.body_visible,
+                self.pose_idx,
+                pose.eye_open,
+                pose.mouth_open,
+            )
+        };
+        submeshes.push(build_floor_disc());
+        self.renderer.set_meshes(&submeshes);
+        self.mesh_dirty = false;
+    }
+
+    fn draw_top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_bar")
+            .exact_height(46.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(16, 19, 28))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 62)))
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    // Brand
+                    ui.add(feather_icon(
+                        egui::include_image!("../assets/icons/feather.svg"),
+                        17.0,
+                        Color32::from_rgb(255, 110, 170),
+                    ));
+                    ui.label(
+                        RichText::new("koiRUSTsu")
+                            .strong()
+                            .size(16.0)
+                            .color(Color32::from_rgb(255, 110, 170)),
+                    );
+                    ui.separator();
+
+                    // Category Tabs with Feather Icons
+                    let tabs = [
+                        (NavTab::Cards, "Cards", egui::include_image!("../assets/icons/grid.svg")),
+                        (NavTab::Face, "Face", egui::include_image!("../assets/icons/smile.svg")),
+                        (NavTab::Body, "Body", egui::include_image!("../assets/icons/user.svg")),
+                        (NavTab::Hair, "Hair", egui::include_image!("../assets/icons/scissors.svg")),
+                        (NavTab::Outfit, "Outfit", egui::include_image!("../assets/icons/layers.svg")),
+                        (NavTab::Info, "Info", egui::include_image!("../assets/icons/info.svg")),
+                        (NavTab::Settings, "Settings", egui::include_image!("../assets/icons/settings.svg")),
+                    ];
+                    for (tab, label, icon_src) in tabs {
+                        let active = self.active_tab == tab && self.left_panel_open;
+                        let fg = if active { Color32::WHITE } else { Color32::from_rgb(185, 194, 214) };
+                        let btn = egui::Button::image_and_text(
+                            feather_icon(icon_src, 14.0, fg),
+                            RichText::new(label).size(12.5).color(fg),
+                        )
+                        .fill(if active {
+                            Color32::from_rgb(220, 72, 136)
+                        } else {
+                            Color32::from_rgb(28, 33, 48)
+                        });
+                        if ui.add(btn).clicked() {
+                            if active {
+                                self.left_panel_open = false;
+                            } else {
+                                self.active_tab = tab;
+                                self.left_panel_open = true;
+                            }
+                        }
+                    }
+
+                    ui.separator();
+
+                    // Uniform Type dropdown (matching Koikatsu screenshot!)
+                    ui.label(RichText::new("Uniform:").size(12.5).color(Color32::from_rgb(165, 175, 198)));
+                    let current_name = COORDINATE_NAMES
+                        .get(self.coord_idx)
+                        .copied()
+                        .unwrap_or("In School");
+                    let prev_coord = self.coord_idx;
+                    egui::ComboBox::from_id_salt("uniform_combo")
+                        .selected_text(current_name)
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for (idx, name) in COORDINATE_NAMES.iter().enumerate() {
+                                if idx < self.card.coordinates.len().max(1) {
+                                    ui.selectable_value(&mut self.coord_idx, idx, *name);
+                                }
+                            }
+                        });
+                    if self.coord_idx != prev_coord {
+                        self.db_solver.reset();
+                        self.mesh_dirty = true;
+                        self.trigger_backend_extract();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let r_icon = if self.right_panel_open {
+                            egui::include_image!("../assets/icons/chevron-right.svg")
+                        } else {
+                            egui::include_image!("../assets/icons/chevron-left.svg")
+                        };
+                        if ui
+                            .add(egui::Button::image_and_text(
+                                feather_icon(r_icon, 14.0, Color32::from_rgb(200, 210, 230)),
+                                RichText::new("Controls").size(12.5),
+                            ))
+                            .clicked()
+                        {
+                            self.right_panel_open = !self.right_panel_open;
+                        }
+                        if ui
+                            .add(egui::Button::image_and_text(
+                                feather_icon(
+                                    egui::include_image!("../assets/icons/folder.svg"),
+                                    14.0,
+                                    Color32::from_rgb(200, 210, 230),
+                                ),
+                                RichText::new("Open Card").size(12.5),
+                            ))
+                            .clicked()
+                        {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .add_filter("Koikatsu Card", &["png"])
+                                .pick_file()
+                            {
+                                self.load_card_from_path(&p);
+                            }
+                        }
+                        let (warn_n, err_n) = crate::logger::counts();
+                        let console_label = if err_n > 0 || warn_n > 0 {
+                            format!("~ {warn_n}W {err_n}E")
+                        } else {
+                            "~ Log".to_string()
+                        };
+                        let console_bg = if self.console_open {
+                            Color32::from_rgb(66, 78, 108)
+                        } else if err_n > 0 {
+                            Color32::from_rgb(130, 42, 52)
+                        } else if warn_n > 0 {
+                            Color32::from_rgb(122, 88, 32)
+                        } else {
+                            Color32::from_rgb(28, 33, 48)
+                        };
+                        if ui
+                            .add(egui::Button::new(RichText::new(console_label).size(11.5).color(Color32::WHITE)).fill(console_bg))
+                            .on_hover_text("Toggle Console (~)")
+                            .clicked()
+                        {
+                            self.console_open = !self.console_open;
+                        }
+                        let pill_col = if self.rig.is_some() {
+                            Color32::from_rgb(56, 189, 148)
+                        } else {
+                            Color32::from_rgb(130, 150, 185)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  •  {}",
+                                self.card.parameter.full_name(),
+                                self.backend_status
+                            ))
+                            .size(12.0)
+                            .color(pill_col),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn draw_left_panel(&mut self, ctx: &egui::Context) {
+        if !self.left_panel_open {
+            return;
+        }
+        egui::SidePanel::left("left_drawer")
+            .default_width(365.0)
+            .min_width(300.0)
+            .max_width(480.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(18, 21, 31, 242))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 62)))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| match self.active_tab {
+                NavTab::Cards => self.draw_cards_tab(ctx, ui),
+                NavTab::Face => self.draw_face_tab(ui),
+                NavTab::Body => self.draw_body_tab(ui),
+                NavTab::Hair => self.draw_hair_tab(ui),
+                NavTab::Outfit => self.draw_outfit_tab(ui),
+                NavTab::Info => self.draw_info_tab(ui),
+                NavTab::Settings => self.draw_settings_tab(ui),
+            });
+    }
+
+    fn draw_cards_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add(feather_icon(
+                egui::include_image!("../assets/icons/grid.svg"),
+                15.0,
+                Color32::from_rgb(255, 110, 170),
+            ));
+            ui.label(RichText::new("Character Cards").strong().size(14.5));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::image_and_text(
+                        feather_icon(
+                            egui::include_image!("../assets/icons/folder.svg"),
+                            13.0,
+                            Color32::from_rgb(200, 210, 230),
+                        ),
+                        RichText::new("Folder").size(12.0),
+                    ))
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        let label = dir
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Custom".into());
+                        self.card_folders.push((label, dir));
+                        self.selected_folder = self.card_folders.len() - 1;
+                        self.current_subpath.clear();
+                        self.folder_filters.clear();
+                        self.scan_selected_folder();
+                    }
+                }
+                if ui
+                    .add(egui::Button::image_and_text(
+                        feather_icon(
+                            egui::include_image!("../assets/icons/refresh-cw.svg"),
+                            13.0,
+                            Color32::from_rgb(200, 210, 230),
+                        ),
+                        RichText::new("Refresh").size(12.0),
+                    ))
+                    .clicked()
+                {
+                    self.scan_selected_folder();
+                }
+            });
+        });
+
+        // Root Folder chips (Female & Workspace; Male / [BetterRepack] / [Community] are browsed inside Female)
+        ui.horizontal_wrapped(|ui| {
+            let mut switch_to = None;
+            for (idx, (label, _)) in self.card_folders.iter().enumerate() {
+                let sel = idx == self.selected_folder;
+                if ui.selectable_label(sel, label).clicked() {
+                    switch_to = Some(idx);
+                }
+            }
+            if let Some(idx) = switch_to {
+                self.selected_folder = idx;
+                self.current_subpath.clear();
+                self.folder_filters.clear();
+                self.scan_selected_folder();
+            }
+        });
+
+        // Search box + Filters toggle
+        let active_pill_count = self.tag_filters.len() + self.folder_filters.len();
+        ui.horizontal(|ui| {
+            ui.add(feather_icon(
+                egui::include_image!("../assets/icons/search.svg"),
+                14.0,
+                Color32::from_rgb(150, 160, 185),
+            ));
+            let filter_btn_lbl = if active_pill_count > 0 {
+                format!("Filters ({active_pill_count})")
+            } else {
+                "Filters".to_string()
+            };
+            let reserve_w = if active_pill_count > 0 { 112.0 } else { 92.0 };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.card_search)
+                    .hint_text("Search / #tag -#no folder:dir...")
+                    .desired_width((ui.available_width() - reserve_w).max(90.0)),
+            );
+            let fbtn = egui::Button::new(
+                RichText::new(filter_btn_lbl).size(11.5).color(
+                    if self.show_card_filters || active_pill_count > 0 {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(195, 205, 225)
+                    },
+                ),
+            )
+            .fill(if active_pill_count > 0 {
+                Color32::from_rgb(200, 68, 128)
+            } else if self.show_card_filters {
+                Color32::from_rgb(52, 62, 88)
+            } else {
+                Color32::from_rgb(32, 37, 52)
+            });
+            if ui.add(fbtn).clicked() {
+                self.show_card_filters = !self.show_card_filters;
+            }
+            if ui
+                .add(egui::Button::image(feather_icon(
+                    egui::include_image!("../assets/icons/x.svg"),
+                    13.0,
+                    Color32::from_rgb(185, 195, 215),
+                )))
+                .on_hover_text("Clear search & filters")
+                .clicked()
+            {
+                self.card_search.clear();
+                self.tag_filters.clear();
+                self.folder_filters.clear();
+            }
+        });
+
+        // Collapsible Tag & Folder Filter Panel
+        if self.show_card_filters {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(24, 28, 40))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(48, 56, 78)))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(egui::Margin::same(7))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.filter_show_folders, "Show Subfolders");
+                        ui.checkbox(&mut self.filter_show_nested_cards, "Nested Cards");
+                        if !self.tag_filters.is_empty() || !self.folder_filters.is_empty() || !self.card_search.is_empty() {
+                            if ui.small_button("Reset Filters").clicked() {
+                                self.card_search.clear();
+                                self.tag_filters.clear();
+                                self.folder_filters.clear();
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new("Click chip: Include (+) -> Exclude (-) -> Clear | Right-click: Exclude")
+                            .size(10.5)
+                            .color(Color32::from_rgb(140, 150, 175)),
+                    );
+
+                    // Known Tags row
+                    let mut tag_names: BTreeSet<String> = BTreeSet::new();
+                    for t in &self.all_known_tags {
+                        tag_names.insert(t.clone());
+                    }
+                    for t in self.tag_filters.keys() {
+                        tag_names.insert(t.clone());
+                    }
+                    if !tag_names.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Tags:").size(11.0).strong().color(Color32::from_rgb(185, 195, 220)));
+                            for t in tag_names {
+                                Self::filter_chip(ui, "#", &t, &mut self.tag_filters);
+                            }
+                        });
+                    }
+
+                    // Folder chips (act just like tags with Include / Exclude!)
+                    let mut folder_names: BTreeSet<String> = BTreeSet::new();
+                    for c in &self.cards {
+                        for seg in &c.dir_parts {
+                            folder_names.insert(seg.clone());
+                        }
+                    }
+                    for f in self.folder_filters.keys() {
+                        folder_names.insert(f.clone());
+                    }
+                    if !folder_names.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Folders:").size(11.0).strong().color(Color32::from_rgb(185, 195, 220)));
+                            for f in folder_names {
+                                Self::filter_chip(ui, "", &f, &mut self.folder_filters);
+                            }
+                        });
+                    }
+                });
+        }
+
+        // Subfolder breadcrumbs when inside a nested directory
+        let root_label = self
+            .card_folders
+            .get(self.selected_folder)
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| "Root".to_string());
+        if !self.current_subpath.is_empty() {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Up").clicked() {
+                    if let Some(pos) = self.current_subpath.rfind('/') {
+                        self.current_subpath.truncate(pos);
+                    } else {
+                        self.current_subpath.clear();
+                    }
+                }
+                if ui.selectable_label(false, &root_label).clicked() {
+                    self.current_subpath.clear();
+                }
+                let segs: Vec<String> = self
+                    .current_subpath
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect();
+                let mut acc = String::new();
+                for (i, seg) in segs.iter().enumerate() {
+                    ui.label(RichText::new("/").color(Color32::from_rgb(120, 130, 155)));
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    let is_last = i + 1 == segs.len();
+                    if ui.selectable_label(is_last, seg).clicked() && !is_last {
+                        self.current_subpath = acc.clone();
+                    }
+                }
+            });
+        }
+
+        ui.add_space(3.0);
+
+        let filter = CardFilterSpec::from_query_and_pills(&self.card_search, &self.tag_filters, &self.folder_filters);
+        let has_filter = !filter.is_empty();
+        let root_dir = self
+            .card_folders
+            .get(self.selected_folder)
+            .map(|(_, p)| p.clone())
+            .unwrap_or_default();
+
+        // Collect direct subfolders (shown FIRST when no filter is active!)
+        let direct_folders: Vec<FolderTile> = if !has_filter && self.filter_show_folders && root_dir.exists() {
+            list_direct_subfolders(&root_dir, &self.current_subpath, &self.cards, &filter.exclude_folders)
+        } else {
+            Vec::new()
+        };
+
+        // Collect matching cards:
+        // - When filtering/searching (`has_filter`), search recursively through nested subfolders!
+        // - Without filters, show direct cards in `current_subpath` (plus nested cards if `filter_show_nested_cards`).
+        let sub_prefix = if self.current_subpath.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.current_subpath)
+        };
+        let mut filtered_cards: Vec<usize> = Vec::new();
+        for (i, c) in self.cards.iter().enumerate() {
+            let in_scope = self.current_subpath.is_empty()
+                || c.rel_dir == self.current_subpath
+                || c.rel_dir.starts_with(&sub_prefix);
+            if !in_scope {
+                continue;
+            }
+            if has_filter {
+                if filter.matches_card(c) {
+                    filtered_cards.push(i);
+                }
+            } else if self.filter_show_nested_cards || c.rel_dir == self.current_subpath {
+                filtered_cards.push(i);
+            }
+        }
+
+        enum GridItem {
+            Folder(usize),
+            Card(usize),
+        }
+        let mut grid_items: Vec<GridItem> = Vec::with_capacity(direct_folders.len() + filtered_cards.len());
+        for fi in 0..direct_folders.len() {
+            grid_items.push(GridItem::Folder(fi));
+        }
+        for ci in filtered_cards.iter().copied() {
+            grid_items.push(GridItem::Card(ci));
+        }
+
+        let status_lbl = if self.card_scanning && self.cards.is_empty() {
+            "Indexing cards into SQLite...".to_string()
+        } else if direct_folders.is_empty() {
+            format!("{} cards{}", filtered_cards.len(), if self.card_scanning { " (syncing...)" } else { "" })
+        } else {
+            format!(
+                "{} folders, {} cards{}",
+                direct_folders.len(),
+                filtered_cards.len(),
+                if self.card_scanning { " (syncing...)" } else { "" }
+            )
+        };
+        ui.label(
+            RichText::new(status_lbl)
+                .size(11.5)
+                .color(Color32::from_rgb(138, 148, 170)),
+        );
+
+        enum PendingAction {
+            LoadCard(PathBuf),
+            EnterFolder(String),
+            FilterFolder(String, FilterState),
+            OpenTagEditor(PathBuf, String, String, String),
+            AddTag(PathBuf, String),
+            RemoveTag(PathBuf, String),
+            ClearTags(PathBuf),
+            ClearAlias(PathBuf),
+            RevealInExplorer(PathBuf),
+        }
+
+        let mut action: Option<PendingAction> = None;
+        let cols = 3usize;
+        let spacing = 8.0;
+        let card_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(80.0);
+        let card_h = card_w * 1.38;
+        let total_rows = grid_items.len().div_ceil(cols);
+        let known_tags_snap = self.all_known_tags.clone();
+        let current_sub_snap = self.current_subpath.clone();
+
+        egui::ScrollArea::vertical().show_rows(ui, card_h, total_rows, |ui, row_range| {
+            for row_idx in row_range {
+                let start = row_idx * cols;
+                let end = (start + cols).min(grid_items.len());
+                let row = &grid_items[start..end];
+                ui.horizontal(|ui| {
+                    for item in row {
+                        match item {
+                            GridItem::Folder(fi) => {
+                                let tile = &direct_folders[*fi];
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
+                                let stroke = if resp.hovered() {
+                                    Stroke::new(1.5, Color32::from_rgb(255, 130, 185))
+                                } else {
+                                    Stroke::new(1.0, Color32::from_rgb(56, 66, 94))
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(7),
+                                    Color32::from_rgb(28, 34, 50),
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                // Subtle preview thumbnail in folder card if indexed
+                                if let Some(prev_path) = &tile.preview_card_path {
+                                    if !self.card_thumbs.contains_key(prev_path) {
+                                        if let Some(ce) = self.cards.iter().find(|c| &c.path == prev_path) {
+                                            if let Ok(img) = image::load_from_memory(&ce.thumb_png) {
+                                                let rgba = img.to_rgba8();
+                                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                                let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                                                let tex = ctx.load_texture(prev_path.to_string_lossy(), cimg, egui::TextureOptions::LINEAR);
+                                                self.card_thumbs.insert(prev_path.clone(), tex);
+                                            }
+                                        }
+                                    }
+                                    if let Some(tex) = self.card_thumbs.get(prev_path) {
+                                        ui.painter().image(
+                                            tex.id(),
+                                            rect.shrink(6.0),
+                                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 58),
+                                        );
+                                    }
+                                }
+
+                                // Painted folder emblem
+                                let tab_r = egui::Rect::from_min_size(
+                                    egui::pos2(rect.center().x - 20.0, rect.center().y - 24.0),
+                                    Vec2::new(18.0, 7.0),
+                                );
+                                let body_r = egui::Rect::from_min_size(
+                                    egui::pos2(rect.center().x - 22.0, rect.center().y - 18.0),
+                                    Vec2::new(44.0, 30.0),
+                                );
+                                ui.painter().rect_filled(tab_r, CornerRadius::same(2), Color32::from_rgb(236, 108, 166));
+                                ui.painter().rect_filled(body_r, CornerRadius::same(4), Color32::from_rgb(255, 134, 188));
+
+                                // Count pill top-right
+                                if tile.card_count > 0 {
+                                    let cnt = format!("{}", tile.card_count);
+                                    let pr = egui::Rect::from_min_max(
+                                        egui::pos2(rect.right() - 36.0, rect.top() + 5.0),
+                                        egui::pos2(rect.right() - 5.0, rect.top() + 20.0),
+                                    );
+                                    ui.painter().rect_filled(pr, CornerRadius::same(4), Color32::from_rgba_unmultiplied(12, 16, 26, 200));
+                                    ui.painter().text(
+                                        pr.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        cnt,
+                                        egui::FontId::proportional(10.0),
+                                        Color32::from_rgb(200, 215, 245),
+                                    );
+                                }
+
+                                let scrim = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + 2.0, rect.bottom() - 24.0),
+                                    egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+                                );
+                                ui.painter().rect_filled(
+                                    scrim,
+                                    CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 },
+                                    Color32::from_rgba_unmultiplied(12, 16, 28, 225),
+                                );
+                                ui.painter().text(
+                                    scrim.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    &tile.name,
+                                    egui::FontId::proportional(11.0),
+                                    Color32::from_rgb(245, 232, 250),
+                                );
+
+                                if resp.clicked() {
+                                    action = Some(PendingAction::EnterFolder(tile.rel_path.clone()));
+                                }
+                                let rel_clone = tile.rel_path.clone();
+                                let fname_clone = tile.name.clone();
+                                let cnt_txt = tile.card_count;
+                                let tip = format!("Folder: {}\n{} cards inside", tile.rel_path, cnt_txt);
+                                let resp = resp.on_hover_text(tip);
+                                resp.context_menu(|ui| {
+                                    ui.label(RichText::new(format!("Folder: {fname_clone}")).strong());
+                                    ui.separator();
+                                    if ui.button("Open Folder").clicked() {
+                                        action = Some(PendingAction::EnterFolder(rel_clone.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(format!("Filter: + Include ({fname_clone})")).clicked() {
+                                        action = Some(PendingAction::FilterFolder(fname_clone.clone(), FilterState::Include));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(format!("Filter: - Exclude ({fname_clone})")).clicked() {
+                                        action = Some(PendingAction::FilterFolder(fname_clone.clone(), FilterState::Exclude));
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                            GridItem::Card(ci) => {
+                                let entry = &self.cards[*ci];
+                                let is_active = self.card.file_path == entry.path.to_string_lossy();
+
+                                if !self.card_thumbs.contains_key(&entry.path) {
+                                    if let Ok(img) = image::load_from_memory(&entry.thumb_png) {
+                                        let rgba = img.to_rgba8();
+                                        let size = [rgba.width() as usize, rgba.height() as usize];
+                                        let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                                        let tex = ctx.load_texture(
+                                            entry.path.to_string_lossy(),
+                                            cimg,
+                                            egui::TextureOptions::LINEAR,
+                                        );
+                                        self.card_thumbs.insert(entry.path.clone(), tex);
+                                    }
+                                }
+
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
+                                let stroke = if is_active {
+                                    Stroke::new(2.0, Color32::from_rgb(255, 95, 158))
+                                } else if resp.hovered() {
+                                    Stroke::new(1.5, Color32::from_rgb(120, 175, 255))
+                                } else {
+                                    Stroke::new(1.0, Color32::from_rgb(42, 48, 66))
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    Color32::from_rgb(26, 30, 42),
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                if let Some(tex) = self.card_thumbs.get(&entry.path) {
+                                    let img_rect = rect.shrink(2.0);
+                                    ui.painter().image(
+                                        tex.id(),
+                                        img_rect,
+                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+
+                                // Top-right tag pill badge when tagged
+                                if !entry.user_tags.is_empty() {
+                                    let badge = if entry.user_tags.len() == 1 {
+                                        format!("#{}", entry.user_tags[0])
+                                    } else {
+                                        format!("#{} +{}", entry.user_tags[0], entry.user_tags.len() - 1)
+                                    };
+                                    let badge_w = (badge.len() as f32 * 5.6 + 8.0).clamp(32.0, card_w - 8.0);
+                                    let br = egui::Rect::from_min_max(
+                                        egui::pos2(rect.right() - badge_w - 4.0, rect.top() + 4.0),
+                                        egui::pos2(rect.right() - 4.0, rect.top() + 19.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        br,
+                                        CornerRadius::same(4),
+                                        Color32::from_rgba_unmultiplied(18, 24, 38, 215),
+                                    );
+                                    ui.painter().text(
+                                        br.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        badge,
+                                        egui::FontId::proportional(9.5),
+                                        Color32::from_rgb(155, 225, 255),
+                                    );
+                                }
+
+                                // Subfolder subtle badge above name when displayed from nested subfolder
+                                let show_sub_badge = !entry.rel_dir.is_empty() && entry.rel_dir != current_sub_snap;
+                                let scrim_h = if show_sub_badge { 33.0 } else { 22.0 };
+                                let scrim = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + 2.0, rect.bottom() - scrim_h),
+                                    egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+                                );
+                                ui.painter().rect_filled(
+                                    scrim,
+                                    CornerRadius { nw: 0, ne: 0, sw: 5, se: 5 },
+                                    Color32::from_rgba_unmultiplied(10, 12, 18, 210),
+                                );
+                                if show_sub_badge {
+                                    ui.painter().text(
+                                        egui::pos2(scrim.center().x, scrim.top() + 7.5),
+                                        egui::Align2::CENTER_CENTER,
+                                        &entry.rel_dir,
+                                        egui::FontId::proportional(9.0),
+                                        Color32::from_rgb(160, 175, 205),
+                                    );
+                                }
+                                let name_col = if !entry.alias.is_empty() {
+                                    Color32::from_rgb(255, 216, 138)
+                                } else {
+                                    Color32::WHITE
+                                };
+                                let name_y = if show_sub_badge { scrim.bottom() - 10.5 } else { scrim.center().y };
+                                ui.painter().text(
+                                    egui::pos2(scrim.center().x, name_y),
+                                    egui::Align2::CENTER_CENTER,
+                                    entry.display_name(),
+                                    egui::FontId::proportional(11.0),
+                                    name_col,
+                                );
+
+                                if resp.clicked() {
+                                    action = Some(PendingAction::LoadCard(entry.path.clone()));
+                                }
+
+                                // Right-click context menu (Tags, Alias, Folder jump, Explorer)
+                                let p_clone = entry.path.clone();
+                                let n_clone = entry.name.clone();
+                                let a_clone = entry.alias.clone();
+                                let r_clone = entry.rel_dir.clone();
+                                let t_clone = entry.user_tags.clone();
+                                resp.context_menu(|ui| {
+                                    ui.label(RichText::new(entry.display_name()).strong());
+                                    if !a_clone.is_empty() {
+                                        ui.label(RichText::new(format!("Original: {n_clone}")).size(10.5).color(Color32::from_rgb(155, 165, 190)));
+                                    }
+                                    ui.separator();
+                                    if ui.button("Open Card").clicked() {
+                                        action = Some(PendingAction::LoadCard(p_clone.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Edit Tags & Alias...").clicked() {
+                                        action = Some(PendingAction::OpenTagEditor(
+                                            p_clone.clone(),
+                                            n_clone.clone(),
+                                            r_clone.clone(),
+                                            a_clone.clone(),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                    ui.menu_button("Quick Tags", |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.quick_tag_input)
+                                                    .hint_text("new tag...")
+                                                    .desired_width(96.0),
+                                            );
+                                            if ui.small_button("+").clicked() && !self.quick_tag_input.trim().is_empty() {
+                                                let nt = std::mem::take(&mut self.quick_tag_input);
+                                                action = Some(PendingAction::AddTag(p_clone.clone(), nt));
+                                            }
+                                        });
+                                        if !known_tags_snap.is_empty() {
+                                            ui.separator();
+                                            for kt in &known_tags_snap {
+                                                let mut has = t_clone.iter().any(|x| x.eq_ignore_ascii_case(kt));
+                                                if ui.checkbox(&mut has, format!("#{kt}")).changed() {
+                                                    if has {
+                                                        action = Some(PendingAction::AddTag(p_clone.clone(), kt.clone()));
+                                                    } else {
+                                                        action = Some(PendingAction::RemoveTag(p_clone.clone(), kt.clone()));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if !r_clone.is_empty() && r_clone != current_sub_snap {
+                                        if ui.button(format!("Jump to Folder ({r_clone})")).clicked() {
+                                            action = Some(PendingAction::EnterFolder(r_clone.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button("Reveal in Explorer").clicked() {
+                                        action = Some(PendingAction::RevealInExplorer(p_clone.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Copy File Path").clicked() {
+                                        ctx.copy_text(p_clone.to_string_lossy().into_owned());
+                                        ui.close_menu();
+                                    }
+                                    if !a_clone.is_empty() {
+                                        if ui.button("Clear Alias").clicked() {
+                                            action = Some(PendingAction::ClearAlias(p_clone.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if !t_clone.is_empty() {
+                                        if ui.button("Clear All Tags").clicked() {
+                                            action = Some(PendingAction::ClearTags(p_clone.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+
+                                let mut tip = entry.display_name().to_string();
+                                if !entry.alias.is_empty() {
+                                    tip.push_str(&format!("\nName: {}", entry.name));
+                                }
+                                if !entry.rel_dir.is_empty() {
+                                    tip.push_str(&format!("\nFolder: {}", entry.rel_dir));
+                                }
+                                if !entry.user_tags.is_empty() {
+                                    let ts: Vec<String> = entry.user_tags.iter().map(|t| format!("#{t}")).collect();
+                                    tip.push_str(&format!("\nTags: {}", ts.join(" ")));
+                                }
+                                if !entry.traits.is_empty() {
+                                    tip.push_str(&format!("\nTraits: {}", entry.traits.join(", ")));
+                                }
+                                tip.push_str(&format!("\n{}", entry.path.display()));
+                                resp.on_hover_text(tip);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(act) = action {
+            match act {
+                PendingAction::LoadCard(p) => self.load_card_from_path(&p),
+                PendingAction::EnterFolder(rel) => {
+                    self.current_subpath = rel;
+                    self.card_search.clear();
+                    self.folder_filters.clear();
+                }
+                PendingAction::FilterFolder(name, st) => {
+                    self.folder_filters.insert(name, st);
+                    self.show_card_filters = true;
+                }
+                PendingAction::OpenTagEditor(card_path, card_name, rel_dir, alias_input) => {
+                    self.tag_editor = Some(CardTagEditorState {
+                        card_path,
+                        card_name,
+                        rel_dir,
+                        alias_input,
+                        new_tag_input: String::new(),
+                    });
+                }
+                PendingAction::AddTag(p, t) => self.add_card_tag(&p, &t),
+                PendingAction::RemoveTag(p, t) => self.remove_card_tag(&p, &t),
+                PendingAction::ClearTags(p) => self.clear_card_tags(&p),
+                PendingAction::ClearAlias(p) => self.set_card_alias(&p, ""),
+                PendingAction::RevealInExplorer(p) => {
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(format!("/select,{}", p.to_string_lossy()))
+                            .spawn();
+                    }
+                    #[cfg(not(windows))]
+                    let _ = p;
+                }
+            }
+        }
+    }
+
+    fn filter_chip(
+        ui: &mut egui::Ui,
+        prefix: &str,
+        label: &str,
+        map: &mut HashMap<String, FilterState>,
+    ) {
+        let cur = map.get(label).copied();
+        let (text, fill, stroke, txt_col) = match cur {
+            Some(FilterState::Include) => (
+                format!("+{prefix}{label}"),
+                Color32::from_rgb(24, 78, 66),
+                Stroke::new(1.0, Color32::from_rgb(64, 212, 160)),
+                Color32::from_rgb(210, 255, 238),
+            ),
+            Some(FilterState::Exclude) => (
+                format!("-{prefix}{label}"),
+                Color32::from_rgb(86, 28, 42),
+                Stroke::new(1.0, Color32::from_rgb(245, 92, 118)),
+                Color32::from_rgb(255, 205, 215),
+            ),
+            None => (
+                format!("{prefix}{label}"),
+                Color32::from_rgb(34, 40, 56),
+                Stroke::new(1.0, Color32::from_rgb(56, 66, 92)),
+                Color32::from_rgb(200, 210, 232),
+            ),
+        };
+        let btn = egui::Button::new(RichText::new(text).size(10.8).color(txt_col))
+            .fill(fill)
+            .stroke(stroke);
+        let resp = ui.add(btn);
+        if resp.clicked() {
+            match cur {
+                None => {
+                    map.insert(label.to_string(), FilterState::Include);
+                }
+                Some(FilterState::Include) => {
+                    map.insert(label.to_string(), FilterState::Exclude);
+                }
+                Some(FilterState::Exclude) => {
+                    map.remove(label);
+                }
+            }
+        } else if resp.secondary_clicked() {
+            match cur {
+                Some(FilterState::Exclude) => {
+                    map.remove(label);
+                }
+                _ => {
+                    map.insert(label.to_string(), FilterState::Exclude);
+                }
+            }
+        }
+    }
+
+    fn draw_tag_editor_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut ed) = self.tag_editor.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let pkey = CardDatabase::normalize_path_key(&ed.card_path);
+        let current_tags = self
+            .cards
+            .iter()
+            .find(|c| c.path_key == pkey)
+            .map(|c| c.user_tags.clone())
+            .unwrap_or_default();
+
+        egui::Window::new("Card Tags & Alias")
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tex) = self.card_thumbs.get(&ed.card_path) {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(58.0, 80.0)));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&ed.card_name).strong().size(14.0));
+                        if !ed.rel_dir.is_empty() {
+                            ui.label(
+                                RichText::new(format!("Folder: {}", ed.rel_dir))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(160, 175, 205)),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(ed.card_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+                                .size(11.0)
+                                .color(Color32::from_rgb(130, 140, 165)),
+                        );
+                    });
+                });
+                ui.separator();
+
+                ui.label(RichText::new("Alias (custom card caption):").strong().size(12.0));
+                let mut save_alias = false;
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut ed.alias_input)
+                            .hint_text("Enter custom alias...")
+                            .desired_width(210.0),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        save_alias = true;
+                    }
+                    if ui.button("Save").clicked() {
+                        save_alias = true;
+                    }
+                    if ui.button("Clear").clicked() {
+                        ed.alias_input.clear();
+                        save_alias = true;
+                    }
+                });
+                if save_alias {
+                    self.set_card_alias(&ed.card_path, &ed.alias_input);
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Card Tags:").strong().size(12.0));
+                if current_tags.is_empty() {
+                    ui.label(RichText::new("No tags assigned yet.").size(11.5).color(Color32::from_rgb(140, 150, 175)));
+                } else {
+                    let mut remove_t: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for t in &current_tags {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(format!("#{t}  ×")).size(11.5))
+                                        .fill(Color32::from_rgb(38, 66, 98)),
+                                )
+                                .clicked()
+                            {
+                                remove_t = Some(t.clone());
+                            }
+                        }
+                    });
+                    if let Some(rt) = remove_t {
+                        self.remove_card_tag(&ed.card_path, &rt);
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let tresp = ui.add(
+                        egui::TextEdit::singleline(&mut ed.new_tag_input)
+                            .hint_text("Add tag (e.g. favorite, blond)...")
+                            .desired_width(235.0),
+                    );
+                    let enter = tresp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Add Tag").clicked() || enter) && !ed.new_tag_input.trim().is_empty() {
+                        let nt = std::mem::take(&mut ed.new_tag_input);
+                        self.add_card_tag(&ed.card_path, &nt);
+                        tresp.request_focus();
+                    }
+                });
+
+                let suggestions: Vec<String> = self
+                    .all_known_tags
+                    .iter()
+                    .filter(|t| !current_tags.iter().any(|ct| ct.eq_ignore_ascii_case(t)))
+                    .cloned()
+                    .collect();
+                if !suggestions.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Existing tags (click to add):").size(11.0).color(Color32::from_rgb(160, 172, 196)));
+                    let mut add_sugg: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for s in &suggestions {
+                            if ui.small_button(format!("+#{s}")).clicked() {
+                                add_sugg = Some(s.clone());
+                            }
+                        }
+                    });
+                    if let Some(st) = add_sugg {
+                        self.add_card_tag(&ed.card_path, &st);
+                    }
+                }
+            });
+
+        if keep_open {
+            self.tag_editor = Some(ed);
+        }
+    }
+
+    fn draw_face_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Face Parameters").strong().size(14.5));
+        let mut color_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Eye L:");
+            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[0].base_color).changed();
+            ui.label("Grad:");
+            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[0].sub_color).changed();
+            ui.label("Brow:");
+            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyebrow_color).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Eye R:");
+            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].base_color).changed();
+            ui.label("Grad:");
+            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].sub_color).changed();
+        });
+        if color_changed {
+            if !self.is_loading_assets {
+                self.loaded_card.custom.face = self.card.custom.face.clone();
+            }
+            self.mesh_dirty = true;
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut changed = false;
+            for (idx, name) in FACE_SHAPE_NAMES.iter().enumerate() {
+                if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(*name).size(12.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            changed |= ui.add(egui::Slider::new(val, 0.0..=1.0).fixed_decimals(2)).changed();
+                        });
+                    });
+                }
+            }
+            if changed {
+                if !self.is_loading_assets {
+                    self.loaded_card.custom.face = self.card.custom.face.clone();
+                }
+                self.mesh_dirty = true;
+            }
+        });
+    }
+
+    fn draw_body_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Body Parameters").strong().size(14.5));
+        let mut changed = false;
+        let mut nip_tex_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Skin Main:");
+            changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.body.skin_main_color).changed();
+            ui.label("Shadow:");
+            changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.body.skin_sub_color).changed();
+        });
+        ui.add_space(4.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Nipples & Bust Physics").strong().size(12.5));
+            ui.horizontal(|ui| {
+                ui.label("Nip Type:");
+                let nip_names = [
+                    "Type 1", "Type 2", "Type 3", "Type 4", "Type 5", "Type 6", "Type 7",
+                ];
+                let cur = nip_names
+                    .get(self.card.custom.body.nip_id.clamp(0, 6) as usize)
+                    .copied()
+                    .unwrap_or("Type 1");
+                egui::ComboBox::from_id_salt("nip_type_combo")
+                    .selected_text(cur)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, lbl) in nip_names.iter().enumerate() {
+                            if ui.selectable_value(&mut self.card.custom.body.nip_id, idx as i32, *lbl).changed() {
+                                nip_tex_changed = true;
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.label("Color:");
+                changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.body.nip_color).changed();
+            });
+            changed |= ui.add(egui::Slider::new(&mut self.card.custom.body.areola_size, 0.0..=1.0).text("Areola Size")).changed();
+            changed |= ui.add(egui::Slider::new(&mut self.card.custom.body.nip_gloss_power, 0.0..=1.0).text("Nip Gloss")).changed();
+            changed |= ui.add(egui::Slider::new(&mut self.card.custom.body.bust_softness, 0.0..=1.0).text("Bust Softness")).changed();
+            changed |= ui.add(egui::Slider::new(&mut self.card.custom.body.bust_weight, 0.0..=1.0).text("Bust Weight")).changed();
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (idx, name) in BODY_SHAPE_NAMES.iter().enumerate() {
+                if let Some(val) = self.card.custom.body.shape_value_body.get_mut(idx) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(*name).size(12.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let range = if *val < 0.0 || *val > 1.0 {
+                                val.min(-1.0)..=val.max(2.0)
+                            } else {
+                                0.0..=1.0
+                            };
+                            changed |= ui.add(egui::Slider::new(val, range).fixed_decimals(2)).changed();
+                        });
+                    });
+                }
+            }
+        });
+        if changed {
+            if !self.is_loading_assets {
+                self.loaded_card.custom.body = self.card.custom.body.clone();
+                if let Some(rig) = &self.rig {
+                    let (head_y, height_ratio) = rig.estimate_character_metrics(&self.loaded_card, self.loaded_coord_idx);
+                    self.char_head_y = head_y;
+                    self.char_height_ratio = height_ratio;
+                }
+            }
+            self.mesh_dirty = true;
+        }
+        if nip_tex_changed {
+            if self.abdata_dir.exists() && self.rig.is_some() {
+                self.request_seq += 1;
+                let nid = self.card.custom.body.nip_id;
+                let mod_ref = self
+                    .card
+                    .uar_info
+                    .iter()
+                    .find(|u| u.property == "ChaFileBody.nipId" || u.property.ends_with("ChaFileBody.nipId"))
+                    .map(|u| crate::backend::ModSlotRef {
+                        mod_id: u.mod_id.clone(),
+                        slot: u.slot,
+                        category: u.category_no,
+                    });
+                self.backend.send_texture(self.request_seq, "nip", 423, nid, "NipTex", mod_ref);
+            } else {
+                self.trigger_backend_extract();
+            }
+        }
+    }
+
+    fn draw_hair_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Hair Style & Colors").strong().size(14.5));
+        ui.separator();
+        let part_names = ["Back Hair", "Front Hair", "Side Hair", "Extension"];
+        let mut changed = false;
+        for (i, hp) in self.card.custom.hair.parts.iter_mut().enumerate() {
+            let label = part_names.get(i).copied().unwrap_or("Hair");
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{label} (ID: {})", hp.id)).strong());
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Base:");
+                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut hp.base_color).changed();
+                    ui.label("Root:");
+                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut hp.start_color).changed();
+                    ui.label("Tip:");
+                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut hp.end_color).changed();
+                });
+                changed |= ui.add(egui::Slider::new(&mut hp.length, 0.0..=1.0).text("Length")).changed();
+            });
+        }
+        if changed {
+            if !self.is_loading_assets {
+                self.loaded_card.custom.hair = self.card.custom.hair.clone();
+            }
+            self.mesh_dirty = true;
+        }
+    }
+
+    fn draw_outfit_tab(&mut self, ui: &mut egui::Ui) {
+        let cname = COORDINATE_NAMES.get(self.coord_idx).copied().unwrap_or("Outfit");
+        ui.label(RichText::new(format!("Outfit — {cname}")).strong().size(14.5));
+        ui.separator();
+        let mut changed = false;
+        let coord_idx = self.coord_idx;
+        let body_snap = crate::card::PushupBodySliders::from_body_custom(&self.card.custom.body);
+
+        // Pushup section (KK_Pushup compatible controls: Type Bra/Top, Enabled, Firmness..Flatten Nipples, Advanced)
+        let pushup_status = self
+            .rig
+            .as_ref()
+            .map(|r| r.effective_bust_state(&self.loaded_card, coord_idx, &self.clothes_state, self.shoes_type).active_source)
+            .unwrap_or("None");
+        egui::CollapsingHeader::new(
+            RichText::new(format!("Pushup (Active: {pushup_status})"))
+                .strong()
+                .size(13.0)
+                .color(Color32::from_rgb(255, 130, 185)),
+        )
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Type:");
+                ui.selectable_value(&mut self.pushup_ui_is_top, false, "Bra");
+                ui.selectable_value(&mut self.pushup_ui_is_top, true, "Top");
+            });
+            let map = if self.pushup_ui_is_top {
+                &mut self.card.pushup.top
+            } else {
+                &mut self.card.pushup.bra
+            };
+            let cfg = map.entry(coord_idx).or_insert_with(|| {
+                let mut d = crate::card::PushupClothConfig::default();
+                d.adv = body_snap.clone();
+                d
+            });
+            changed |= ui.checkbox(&mut cfg.enabled, "Enabled").changed();
+
+            let pct_slider = |ui: &mut egui::Ui, label: &str, v: &mut f32, def: f32| -> bool {
+                let mut c = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(11.8));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset").clicked() {
+                            *v = def;
+                            c = true;
+                        }
+                        let mut pct = (*v * 100.0).round();
+                        if ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).fixed_decimals(0)).changed() {
+                            *v = (pct / 100.0).clamp(0.0, 1.0);
+                            c = true;
+                        }
+                    });
+                });
+                c
+            };
+
+            changed |= pct_slider(ui, "Firmness", &mut cfg.firmness, 0.90);
+            changed |= pct_slider(ui, "Lift", &mut cfg.lift, 0.60);
+            changed |= pct_slider(ui, "Push Together", &mut cfg.push_together, 0.55);
+            changed |= pct_slider(ui, "Squeeze", &mut cfg.squeeze, 0.60);
+            changed |= pct_slider(ui, "Center Nipples", &mut cfg.center_nipples, 0.50);
+            changed |= ui.checkbox(&mut cfg.flatten_nipples, "Flatten Nipples").changed();
+            ui.separator();
+            changed |= ui.checkbox(&mut cfg.use_advanced, "Advanced Mode").changed();
+            ui.horizontal(|ui| {
+                if ui.button("Copy Body").clicked() {
+                    cfg.adv = body_snap.clone();
+                    changed = true;
+                }
+                if ui.button("Copy Basic").clicked() {
+                    let mut out = body_snap.clone();
+                    out.softness = (body_snap.softness * (1.0 - cfg.firmness * 0.92)).clamp(0.04, 1.0);
+                    out.weight = (body_snap.weight * (1.0 - cfg.lift * 0.55)).clamp(0.0, 1.0);
+                    out.vertical_position = (body_snap.vertical_position
+                        + cfg.lift * (1.0 - body_snap.vertical_position) * 0.32
+                        + (cfg.lift - 0.5) * 0.06)
+                        .clamp(0.0, 1.0);
+                    out.vertical_angle = (body_snap.vertical_angle + (cfg.lift - 0.5) * 0.24).clamp(0.0, 1.0);
+                    out.horizontal_angle = (body_snap.horizontal_angle
+                        - cfg.push_together * 0.30
+                        + (cfg.center_nipples - 0.5) * 0.14)
+                        .clamp(0.0, 1.0);
+                    out.horizontal_position = (body_snap.horizontal_position - cfg.push_together * 0.28).clamp(0.0, 1.0);
+                    out.depth = (body_snap.depth + cfg.squeeze * 0.22).clamp(0.0, 1.0);
+                    out.roundness = (body_snap.roundness - cfg.squeeze * 0.15).clamp(0.0, 1.0);
+                    if cfg.flatten_nipples {
+                        out.areola_depth = out.areola_depth.min(0.15);
+                        out.nipple_depth = 0.0;
+                    }
+                    cfg.adv = out;
+                    changed = true;
+                }
+            });
+            if cfg.use_advanced {
+                changed |= pct_slider(ui, "Size", &mut cfg.adv.size, body_snap.size);
+                changed |= pct_slider(ui, "Vertical Pos", &mut cfg.adv.vertical_position, body_snap.vertical_position);
+                changed |= pct_slider(ui, "Horiz Angle", &mut cfg.adv.horizontal_angle, body_snap.horizontal_angle);
+                changed |= pct_slider(ui, "Horiz Pos", &mut cfg.adv.horizontal_position, body_snap.horizontal_position);
+                changed |= pct_slider(ui, "Vertical Angle", &mut cfg.adv.vertical_angle, body_snap.vertical_angle);
+                changed |= pct_slider(ui, "Depth", &mut cfg.adv.depth, body_snap.depth);
+                changed |= pct_slider(ui, "Roundness", &mut cfg.adv.roundness, body_snap.roundness);
+                changed |= pct_slider(ui, "Softness", &mut cfg.adv.softness, body_snap.softness);
+                changed |= pct_slider(ui, "Weight", &mut cfg.adv.weight, body_snap.weight);
+                changed |= pct_slider(ui, "Areola Depth", &mut cfg.adv.areola_depth, body_snap.areola_depth);
+                changed |= pct_slider(ui, "Nipple Width", &mut cfg.adv.nipple_width, body_snap.nipple_width);
+                changed |= pct_slider(ui, "Nipple Depth", &mut cfg.adv.nipple_depth, body_snap.nipple_depth);
+            }
+        });
+
+        ui.separator();
+        if let Some(coord) = self.card.coordinates.get_mut(self.coord_idx) {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (i, cp) in coord.parts.iter_mut().enumerate() {
+                    let sname = CLOTH_SLOT_NAMES.get(i).copied().unwrap_or("Part");
+                    let resolved_name = self
+                        .rig
+                        .as_ref()
+                        .and_then(|r| r.parts.get(&format!("cloth_{i}")))
+                        .map(|p| p.name.as_str())
+                        .filter(|n| !n.is_empty());
+                    let title = if let Some(rn) = resolved_name {
+                        format!("{sname}: {rn} (ID {})", cp.id)
+                    } else {
+                        format!("{sname}: ID {}", cp.id)
+                    };
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).strong().size(12.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                for ci in cp.color_info.iter_mut().take(3).rev() {
+                                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut ci.base_color).changed();
+                                }
+                            });
+                        });
+                        for (ci_idx, ci) in cp.color_info.iter_mut().take(3).enumerate() {
+                            if ci.pattern > 0 {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("Pat {} #{}", ci_idx + 1, ci.pattern)).size(11.5));
+                                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut ci.pattern_color).changed();
+                                    ui.label(RichText::new("W").size(11.0));
+                                    changed |= ui.add(egui::DragValue::new(&mut ci.tiling[0]).speed(0.01).range(0.0..=1.0).fixed_decimals(2)).changed();
+                                    ui.label(RichText::new("H").size(11.0));
+                                    changed |= ui.add(egui::DragValue::new(&mut ci.tiling[1]).speed(0.01).range(0.0..=1.0).fixed_decimals(2)).changed();
+                                });
+                            }
+                        }
+                        if cp.embleme_id > 0 || cp.embleme_id_2 > 0 {
+                            ui.label(
+                                RichText::new(format!("Emblem: #{} / #{}", cp.embleme_id, cp.embleme_id_2))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(160, 175, 205)),
+                            );
+                        }
+                    });
+                }
+                let active_acc: Vec<_> = coord
+                    .accessories
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.acc_type > 120 && a.id > 0)
+                    .collect();
+                if !active_acc.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Accessories").strong());
+                    for (slot, ap) in active_acc {
+                        ui.label(format!("Slot {}: Type {} / ID {} ({})", slot + 1, ap.acc_type, ap.id, ap.parent_key));
+                    }
+                }
+            });
+        }
+        if changed {
+            if !self.is_loading_assets {
+                self.loaded_card.pushup = self.card.pushup.clone();
+                self.loaded_card.coordinates = self.card.coordinates.clone();
+            }
+            self.mesh_dirty = true;
+        }
+    }
+
+    fn draw_info_tab(&mut self, ui: &mut egui::Ui) {
+        let p = &self.card.parameter;
+        ui.label(RichText::new("Character Profile").strong().size(14.5));
+        ui.separator();
+        ui.label(format!("Name: {}", p.full_name()));
+        ui.label(format!("Nickname: {}", p.nickname));
+        ui.label(format!("Birthday: {}/{}", p.birth_month, p.birth_day));
+        let blood = match p.blood_type {
+            0 => "A",
+            1 => "B",
+            2 => "O",
+            3 => "AB",
+            _ => "Unknown",
+        };
+        ui.label(format!("Blood Type: {blood}  |  Sex: {}", if p.sex == 0 { "Male" } else { "Female" }));
+        ui.label(format!("Personality ID: {}  |  Club ID: {}", p.personality, p.club_activities));
+        ui.label(format!("Voice Pitch: {:.2}", p.voice_rate));
+        ui.label(format!("Card Format: {} ({})", self.card.marker, self.card.version));
+        if !p.attributes.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Traits:").strong());
+            ui.horizontal_wrapped(|ui| {
+                for attr in &p.attributes {
+                    ui.label(
+                        RichText::new(format!(" {attr} "))
+                            .background_color(Color32::from_rgb(38, 46, 68))
+                            .size(11.5),
+                    );
+                }
+            });
+        }
+    }
+
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Assets & Renderer Settings").strong().size(14.5));
+        ui.separator();
+        ui.label("Koikatsu abdata folder:");
+        let mut ab_str = self.abdata_dir.to_string_lossy().into_owned();
+        if ui.text_edit_singleline(&mut ab_str).changed() {
+            self.abdata_dir = PathBuf::from(ab_str);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Browse abdata...").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.abdata_dir = dir;
+                    self.backend = BackendWorker::spawn(
+                        self.python_exe.clone(),
+                        self.script_path.clone(),
+                        self.abdata_dir.clone(),
+                        self.cache_dir.clone(),
+                    );
+                    self.trigger_backend_extract();
+                }
+            }
+            if ui.button("Reload Assets").clicked() {
+                self.backend = BackendWorker::spawn(
+                    self.python_exe.clone(),
+                    self.script_path.clone(),
+                    self.abdata_dir.clone(),
+                    self.cache_dir.clone(),
+                );
+                self.trigger_backend_extract();
+            }
+        });
+        ui.add_space(8.0);
+        ui.label("Python executable:");
+        ui.text_edit_singleline(&mut self.python_exe);
+        ui.add_space(8.0);
+        ui.label("Static Background Color:");
+        ui.color_edit_button_rgb(&mut self.static_bg_color);
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.show_camera_presets, "Show Camera 1-5 Overlay");
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.reset_outfit_on_card_switch,
+            "Reset to 1st Outfit on Card Switch",
+        );
+        ui.add_space(4.0);
+        if ui
+            .checkbox(&mut self.enable_breast_physics, "Enable Breast Physics")
+            .changed()
+        {
+            if !self.enable_breast_physics {
+                self.db_solver.reset_breast();
+            }
+            self.mesh_dirty = true;
+        }
+        ui.add_space(4.0);
+        if ui
+            .checkbox(&mut self.enable_hair_physics, "Enable Hair Soft Physics")
+            .changed()
+        {
+            if !self.enable_hair_physics {
+                self.db_solver.reset_hair();
+            }
+            self.mesh_dirty = true;
+        }
+    }
+
+    fn draw_right_panel(&mut self, ctx: &egui::Context) {
+        if !self.right_panel_open {
+            return;
+        }
+        egui::SidePanel::right("control_panel")
+            .exact_width(250.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(18, 21, 31, 242))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 62)))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(feather_icon(
+                            egui::include_image!("../assets/icons/sliders.svg"),
+                            14.0,
+                            Color32::from_rgb(255, 110, 170),
+                        ));
+                        ui.label(RichText::new("Control Panel").strong().size(13.5).color(Color32::from_rgb(255, 110, 170)));
+                    });
+                    ui.separator();
+
+                    // Clothing State Quick Presets + Floating Menu Toggle
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Clothing State").size(12.0).color(Color32::from_rgb(165, 175, 198)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.toggle_value(&mut self.show_cloth_state_menu, "States Menu");
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        let is_clothed = self.clothes_state == [0; 9];
+                        let is_under = self.clothes_state[0] == 3
+                            && self.clothes_state[1] == 3
+                            && self.clothes_state[2] == 0
+                            && self.clothes_state[3] == 0;
+                        let is_naked = self.clothes_state == [3; 9];
+                        if ui.selectable_label(is_clothed, "Clothed").clicked() {
+                            self.clothes_state = [0; 9];
+                            self.mesh_dirty = true;
+                        }
+                        if ui.selectable_label(is_under, "Underwear").clicked() {
+                            self.clothes_state = [3, 3, 0, 0, 3, 3, 0, 3, 3];
+                            self.mesh_dirty = true;
+                        }
+                        if ui.selectable_label(is_naked, "Naked").clicked() {
+                            self.clothes_state = [3; 9];
+                            self.mesh_dirty = true;
+                        }
+                    });
+                    if ui.small_button("Pushup Options...").clicked() {
+                        self.active_tab = NavTab::Outfit;
+                        self.left_panel_open = true;
+                    }
+
+                    // Shoe Type
+                    ui.label(RichText::new("Displayed Shoe Type").size(12.0).color(Color32::from_rgb(165, 175, 198)));
+                    ui.horizontal(|ui| {
+                        let prev = self.shoes_type;
+                        ui.selectable_value(&mut self.shoes_type, 0, "Indoors");
+                        ui.selectable_value(&mut self.shoes_type, 1, "Outdoors");
+                        if self.shoes_type != prev {
+                            self.mesh_dirty = true;
+                        }
+                    });
+
+                    // Accessories
+                    ui.horizontal(|ui| {
+                        ui.add(feather_icon(
+                            egui::include_image!("../assets/icons/eye.svg"),
+                            12.5,
+                            Color32::from_rgb(165, 175, 198),
+                        ));
+                        ui.label(RichText::new("Show Accessories").size(12.0).color(Color32::from_rgb(165, 175, 198)));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.show_acc_main, "Main").changed() {
+                            self.mesh_dirty = true;
+                        }
+                        if ui.checkbox(&mut self.show_acc_sub, "Sub").changed() {
+                            self.mesh_dirty = true;
+                        }
+                    });
+
+                    ui.separator();
+
+                    // Expression
+                    ui.horizontal(|ui| {
+                        ui.add(feather_icon(
+                            egui::include_image!("../assets/icons/smile.svg"),
+                            12.5,
+                            Color32::from_rgb(165, 175, 198),
+                        ));
+                        ui.label(RichText::new("Expression").size(12.0).color(Color32::from_rgb(165, 175, 198)));
+                    });
+                    let eye_opts = ["Default", "Smile", "Gentle", "Wink L", "Wink R"];
+                    egui::ComboBox::from_label("Eyes")
+                        .selected_text(eye_opts.get(self.eyes_ptn as usize).copied().unwrap_or("Default"))
+                        .show_ui(ui, |ui| {
+                            for (i, n) in eye_opts.iter().enumerate() {
+                                if ui.selectable_value(&mut self.eyes_ptn, i as i32, *n).changed() {
+                                    self.mesh_dirty = true;
+                                }
+                            }
+                        });
+
+                    if ui.add(egui::Slider::new(&mut self.eye_open, 0.0..=1.0).text("Eye Open")).changed() {
+                        self.mesh_dirty = true;
+                    }
+                    ui.checkbox(&mut self.auto_blink, "Auto Blink");
+
+                    if ui.add(egui::Slider::new(&mut self.mouth_open, 0.0..=1.0).text("Mouth Open")).changed() {
+                        self.mesh_dirty = true;
+                    }
+
+                    ui.separator();
+
+                    // Gaze & Pose
+                    let gaze_opts = ["Camera", "Front", "Left", "Right"];
+                    egui::ComboBox::from_label("Gaze")
+                        .selected_text(gaze_opts[self.gaze_mode])
+                        .show_ui(ui, |ui| {
+                            for (i, n) in gaze_opts.iter().enumerate() {
+                                if ui.selectable_value(&mut self.gaze_mode, i, *n).changed() {
+                                    self.mesh_dirty = true;
+                                }
+                            }
+                        });
+
+                    let head_opts = ["Front", "Follow Cam", "Left", "Right"];
+                    egui::ComboBox::from_label("Head")
+                        .selected_text(head_opts[self.head_dir_mode])
+                        .show_ui(ui, |ui| {
+                            for (i, n) in head_opts.iter().enumerate() {
+                                if ui.selectable_value(&mut self.head_dir_mode, i, *n).changed() {
+                                    self.mesh_dirty = true;
+                                }
+                            }
+                        });
+
+                    let pose_opts = ["Standard", "Idle", "Hands on Hips", "Cute Tilt", "T-Pose"];
+                    egui::ComboBox::from_label("Pose")
+                        .selected_text(pose_opts[self.pose_idx])
+                        .show_ui(ui, |ui| {
+                            for (i, n) in pose_opts.iter().enumerate() {
+                                if ui.selectable_value(&mut self.pose_idx, i, *n).changed() {
+                                    self.mesh_dirty = true;
+                                }
+                            }
+                        });
+                    ui.checkbox(&mut self.animate_pose, "Animate Pose");
+
+                    ui.separator();
+
+                    // Koikatsu Light Settings & Shading
+                    ui.horizontal(|ui| {
+                        ui.add(feather_icon(
+                            egui::include_image!("../assets/icons/sun.svg"),
+                            12.5,
+                            Color32::from_rgb(165, 175, 198),
+                        ));
+                        ui.label(RichText::new("Light & Shading").size(12.0).color(Color32::from_rgb(165, 175, 198)));
+                    });
+                    let shadow_types = [
+                        "Soft Linear",
+                        "Sharp Cel",
+                        "S-Curve",
+                        "Deep Banded",
+                        "Deep & Smooth",
+                        "High-Key Cel",
+                        "Flat / None",
+                    ];
+                    egui::ComboBox::from_label("Shadow Type")
+                        .selected_text(shadow_types.get(self.shadow_type).copied().unwrap_or("Deep & Smooth"))
+                        .show_ui(ui, |ui| {
+                            for (i, n) in shadow_types.iter().enumerate() {
+                                ui.selectable_value(&mut self.shadow_type, i, *n);
+                            }
+                        });
+                    ui.add(egui::Slider::new(&mut self.shadow_density, 0.0..=100.0).fixed_decimals(0).text("Shadow Density"));
+                    ui.add(egui::Slider::new(&mut self.outline_density, 0.0..=100.0).fixed_decimals(0).text("Outline Density"));
+                    ui.add(egui::Slider::new(&mut self.outline_thickness, 0.0..=100.0).fixed_decimals(0).text("Outline Width"));
+                    ui.add(egui::Slider::new(&mut self.light_xy[0], -1.6..=1.6).text("Light X"));
+                    ui.add(egui::Slider::new(&mut self.light_xy[1], -1.0..=1.2).text("Light Y"));
+                    ui.add(egui::Slider::new(&mut self.rim_strength, 0.0..=1.5).text("Rim Light"));
+                    if ui
+                        .add(egui::Button::image_and_text(
+                            feather_icon(
+                                egui::include_image!("../assets/icons/rotate-ccw.svg"),
+                                12.0,
+                                Color32::from_rgb(200, 210, 230),
+                            ),
+                            RichText::new("Reset Light").size(12.0),
+                        ))
+                        .clicked()
+                    {
+                        self.light_xy = [0.60, 0.25];
+                        self.shadow_type = 4;
+                        self.shadow_density = 74.0;
+                        self.outline_density = 100.0;
+                        self.outline_thickness = 31.0;
+                    }
+
+                    ui.separator();
+
+                    // Background
+                    ui.horizontal(|ui| {
+                        ui.add(feather_icon(
+                            egui::include_image!("../assets/icons/image.svg"),
+                            12.5,
+                            Color32::from_rgb(165, 175, 198),
+                        ));
+                        ui.label(RichText::new("Background").size(12.0).color(Color32::from_rgb(165, 175, 198)));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.bg_mode, BgMode::Image, "Image");
+                        ui.radio_value(&mut self.bg_mode, BgMode::Static, "Static");
+                    });
+                    if self.bg_mode == BgMode::Image && !self.bg_paths.is_empty() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Button::image(feather_icon(
+                                    egui::include_image!("../assets/icons/chevron-left.svg"),
+                                    13.0,
+                                    Color32::WHITE,
+                                )))
+                                .clicked()
+                            {
+                                self.bg_index = if self.bg_index == 0 { self.bg_paths.len() - 1 } else { self.bg_index - 1 };
+                            }
+                            ui.label(format!("{:03} / {:03}", self.bg_index + 1, self.bg_paths.len()));
+                            if ui
+                                .add(egui::Button::image(feather_icon(
+                                    egui::include_image!("../assets/icons/chevron-right.svg"),
+                                    13.0,
+                                    Color32::WHITE,
+                                )))
+                                .clicked()
+                            {
+                                self.bg_index = (self.bg_index + 1) % self.bg_paths.len();
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    fn draw_viewport(&mut self, ctx: &egui::Context, render_state: &eframe::egui_wgpu::RenderState, t: f32) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let ppp = ctx.pixels_per_point();
+                let w = ((rect.width() * ppp).round() as u32).max(64);
+                let h = ((rect.height() * ppp).round() as u32).max(64);
+
+                // Draw background behind the transparent 3D render target
+                if self.bg_mode == BgMode::Image {
+                    if let Some(bg_path) = self.bg_paths.get(self.bg_index).cloned() {
+                        if !self.bg_tex_cache.contains_key(&bg_path) {
+                            match image::open(&bg_path) {
+                                Ok(img) => {
+                                    let rgba = img.to_rgba8();
+                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                                    let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                                    let tex = ctx.load_texture(bg_path.to_string_lossy(), cimg, egui::TextureOptions::LINEAR);
+                                    self.bg_tex_cache.insert(bg_path.clone(), tex);
+                                }
+                                Err(e) => {
+                                    crate::logger::warn_once(
+                                        format!("bg_open:{}", bg_path.display()),
+                                        "bg",
+                                        format!("failed loading background {}: {e}", bg_path.display()),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(tex) = self.bg_tex_cache.get(&bg_path) {
+                            // Cover-crop background preserving aspect ratio
+                            let tsz = tex.size_vec2();
+                            let uv = cover_uv(rect.size(), tsz);
+                            ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+                        }
+                    }
+                } else {
+                    let c = Color32::from_rgb(
+                        (self.static_bg_color[0] * 255.0) as u8,
+                        (self.static_bg_color[1] * 255.0) as u8,
+                        (self.static_bg_color[2] * 255.0) as u8,
+                    );
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, c);
+                }
+
+                // Render 3D scene into offscreen texture & draw over background
+                let tex_id = self.renderer.ensure_target(render_state, w, h);
+                let outline_world_w = self.outline_thickness * 0.000045;
+                self.renderer.render(
+                    &self.camera,
+                    self.light_xy,
+                    outline_world_w,
+                    self.outline_density * 0.01,
+                    self.shadow_density * 0.01,
+                    self.shadow_type,
+                    self.rim_strength,
+                    t,
+                );
+
+                ui.painter().image(
+                    tex_id,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+
+                if self.is_loading_assets {
+                    egui::Area::new(egui::Id::new("loading_spinner_overlay"))
+                        .pivot(egui::Align2::CENTER_CENTER)
+                        .fixed_pos(rect.center())
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(14, 18, 28, 220))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(76, 92, 130)))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(egui::Margin::symmetric(18, 14))
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add(
+                                            egui::Spinner::new()
+                                                .size(38.0)
+                                                .color(Color32::from_rgb(245, 114, 178)),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Loading assets...")
+                                                .size(12.5)
+                                                .color(Color32::from_rgb(228, 232, 245)),
+                                        );
+                                    });
+                                });
+                        });
+                }
+
+                // Mouse orbit / pan / zoom interaction
+                let resp = ui.interact(rect, ui.id().with("viewport_drag"), egui::Sense::drag());
+                if resp.dragged_by(egui::PointerButton::Primary) {
+                    let d = resp.drag_delta();
+                    self.camera.yaw += d.x * 0.008;
+                    self.camera.pitch = (self.camera.pitch + d.y * 0.007).clamp(-1.35, 1.35);
+                    self.active_cam_preset = None;
+                    let drag_speed = (d.x * d.x + d.y * d.y).sqrt();
+                    if drag_speed > 2.0 && self.enable_breast_physics {
+                        self.db_solver.add_breast_impulse(d.x, d.y);
+                        self.mesh_dirty = true;
+                    }
+                    if self.head_dir_mode == 1 || self.gaze_mode == 0 {
+                        self.mesh_dirty = true;
+                    }
+                }
+                if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
+                    let d = resp.drag_delta();
+                    let screen_right = Vec3::new(-self.camera.yaw.cos(), 0.0, self.camera.yaw.sin());
+                    self.camera.target -= screen_right * (d.x * 0.0018 * self.camera.distance);
+                    self.camera.target.y += d.y * 0.0018 * self.camera.distance;
+                    self.active_cam_preset = None;
+                    if self.head_dir_mode == 1 || self.gaze_mode == 0 {
+                        self.mesh_dirty = true;
+                    }
+                }
+                if resp.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.1 {
+                        self.camera.distance = (self.camera.distance * (1.0 - scroll * 0.0015)).clamp(0.06, 8.0);
+                        self.active_cam_preset = None;
+                        if self.head_dir_mode == 1 || self.gaze_mode == 0 {
+                            self.mesh_dirty = true;
+                        }
+                    }
+                }
+
+                // Floating Clothing State Menu (top-right of viewport, matching Koikatsu!)
+                if self.show_cloth_state_menu {
+                    let state_pos = egui::pos2(rect.right() - 156.0, rect.top() + 12.0);
+                    egui::Area::new(egui::Id::new("cloth_state_overlay"))
+                        .fixed_pos(state_pos)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(16, 20, 30, 210))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 70, 102)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(136.0);
+                                    let slots = [
+                                        (0usize, "Top"),
+                                        (1, "Bottom"),
+                                        (2, "Bra"),
+                                        (3, "Underwear"),
+                                        (4, "Gloves"),
+                                        (5, "Pantyhose"),
+                                        (6, "Legwear"),
+                                        (7, "Shoes"),
+                                    ];
+                                    for (idx, label) in slots {
+                                        let slot_idx = if idx == 7 && self.shoes_type == 1 { 8 } else { idx };
+                                        let has_part = self
+                                            .rig
+                                            .as_ref()
+                                            .map(|r| r.slot_has_part(slot_idx, self.shoes_type))
+                                            .unwrap_or(true);
+                                        let has_shift = self
+                                            .rig
+                                            .as_ref()
+                                            .map(|r| r.slot_has_shift(slot_idx, self.shoes_type))
+                                            .unwrap_or(false);
+                                        let has_hang = self
+                                            .rig
+                                            .as_ref()
+                                            .map(|r| r.slot_has_hang(slot_idx, self.shoes_type))
+                                            .unwrap_or(false);
+                                        // Clamp invalid intermediate state when item lacks Shift or Hang variant
+                                        if self.clothes_state[slot_idx] == 1 && !has_shift {
+                                            self.clothes_state[slot_idx] = if has_hang { 2 } else { 0 };
+                                            self.mesh_dirty = true;
+                                        } else if self.clothes_state[slot_idx] == 2 && !has_hang {
+                                            self.clothes_state[slot_idx] = 0;
+                                            self.mesh_dirty = true;
+                                        }
+                                        let st = self.clothes_state[slot_idx];
+                                        let st_label = if !has_part {
+                                            "None"
+                                        } else {
+                                            match st {
+                                                0 => "On",
+                                                1 => "Shift",
+                                                2 => "Hang",
+                                                _ => "Off",
+                                            }
+                                        };
+                                        let fill = if !has_part {
+                                            Color32::from_rgb(28, 31, 42)
+                                        } else {
+                                            match st {
+                                                0 => Color32::from_rgb(30, 58, 102),
+                                                1 => Color32::from_rgb(166, 76, 134),
+                                                2 => Color32::from_rgb(138, 88, 172),
+                                                _ => Color32::from_rgb(38, 42, 56),
+                                            }
+                                        };
+                                        let btn = egui::Button::new(
+                                            RichText::new(format!("{label}: {st_label}"))
+                                                .size(11.8)
+                                                .color(if has_part {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_rgb(115, 122, 140)
+                                                }),
+                                        )
+                                        .min_size(Vec2::new(134.0, 22.0))
+                                        .fill(fill);
+                                        if ui.add_enabled(has_part, btn).clicked() {
+                                            let next = match st {
+                                                0 => {
+                                                    if has_shift {
+                                                        1
+                                                    } else if has_hang {
+                                                        2
+                                                    } else {
+                                                        3
+                                                    }
+                                                }
+                                                1 => {
+                                                    if has_hang {
+                                                        2
+                                                    } else {
+                                                        3
+                                                    }
+                                                }
+                                                2 => 3,
+                                                _ => 0,
+                                            };
+                                            if idx == 7 {
+                                                self.clothes_state[7] = next;
+                                                self.clothes_state[8] = next;
+                                            } else {
+                                                self.clothes_state[slot_idx] = next;
+                                            }
+                                            self.mesh_dirty = true;
+                                        }
+                                    }
+                                    // Body visibility toggle
+                                    let b_label = if self.body_visible { "Body: Visible" } else { "Body: Hidden" };
+                                    let b_btn = egui::Button::new(RichText::new(b_label).size(11.8).color(Color32::WHITE))
+                                        .min_size(Vec2::new(134.0, 22.0))
+                                        .fill(if self.body_visible { Color32::from_rgb(30, 58, 102) } else { Color32::from_rgb(38, 42, 56) });
+                                    if ui.add(b_btn).clicked() {
+                                        self.body_visible = !self.body_visible;
+                                        self.mesh_dirty = true;
+                                    }
+                                    ui.add_space(3.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(egui::Button::new(RichText::new("Accs On").size(11.0)).min_size(Vec2::new(64.0, 21.0)))
+                                            .clicked()
+                                        {
+                                            self.show_acc_main = true;
+                                            self.show_acc_sub = true;
+                                            self.mesh_dirty = true;
+                                        }
+                                        if ui
+                                            .add(egui::Button::new(RichText::new("Accs Off").size(11.0)).min_size(Vec2::new(64.0, 21.0)))
+                                            .clicked()
+                                        {
+                                            self.show_acc_main = false;
+                                            self.show_acc_sub = false;
+                                            self.mesh_dirty = true;
+                                        }
+                                    });
+                                });
+                        });
+                }
+
+                // Floating Camera Presets 1..5 + Save (hidden by default; toggle in Settings)
+                if self.show_camera_presets {
+                let cam_area_pos = egui::pos2(rect.right() - 128.0, rect.bottom() - 228.0);
+                egui::Area::new(egui::Id::new("camera_presets_overlay"))
+                    .fixed_pos(cam_area_pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(16, 20, 30, 210))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 70, 102)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(102.0);
+                                for i in 0..5 {
+                                    let active = self.active_cam_preset == Some(i);
+                                    let btn = egui::Button::image_and_text(
+                                        feather_icon(
+                                            egui::include_image!("../assets/icons/camera.svg"),
+                                            12.5,
+                                            Color32::WHITE,
+                                        ),
+                                        RichText::new(format!("Camera {}", i + 1))
+                                            .size(12.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .min_size(Vec2::new(100.0, 26.0))
+                                    .fill(if active {
+                                        Color32::from_rgb(45, 130, 215)
+                                    } else {
+                                        Color32::from_rgb(30, 54, 96)
+                                    });
+                                    if ui.add(btn).clicked() {
+                                        let p = &self.camera_presets[i];
+                                        let hr = self.char_height_ratio;
+                                        self.camera.target = Vec3::new(p.target.x, p.target.y * hr, p.target.z * hr);
+                                        self.camera.yaw = p.yaw;
+                                        self.camera.pitch = p.pitch;
+                                        self.camera.distance = (p.distance * hr).clamp(0.06, 8.0);
+                                        self.camera.fov_deg = p.fov_deg;
+                                        self.active_cam_preset = Some(i);
+                                        if self.head_dir_mode == 1 || self.gaze_mode == 0 {
+                                            self.mesh_dirty = true;
+                                        }
+                                    }
+                                }
+                                ui.add_space(2.0);
+                                if ui
+                                    .add(
+                                        egui::Button::image_and_text(
+                                            feather_icon(
+                                                egui::include_image!("../assets/icons/save.svg"),
+                                                12.0,
+                                                Color32::WHITE,
+                                            ),
+                                            RichText::new("Save Camera").size(11.5),
+                                        )
+                                        .min_size(Vec2::new(100.0, 24.0))
+                                        .fill(Color32::from_rgb(48, 56, 78)),
+                                    )
+                                    .clicked()
+                                {
+                                    let slot = self.active_cam_preset.unwrap_or(0);
+                                    let scale = self.char_height_ratio.max(0.1);
+                                    self.camera_presets[slot] = CameraState {
+                                        target: Vec3::new(
+                                            self.camera.target.x,
+                                            self.camera.target.y / scale,
+                                            self.camera.target.z / scale,
+                                        ),
+                                        yaw: self.camera.yaw,
+                                        pitch: self.camera.pitch,
+                                        distance: self.camera.distance / scale,
+                                        fov_deg: self.camera.fov_deg,
+                                    };
+                                    self.active_cam_preset = Some(slot);
+                                }
+                            });
+                    });
+                }
+            });
+    }
+
+    fn draw_console(&mut self, ctx: &egui::Context, t: f32) {
+        if !self.console_open {
+            return;
+        }
+        let (entries, warn_n, err_n) = crate::logger::snapshot();
+        let filter_q = self.console_filter.trim().to_ascii_lowercase();
+        let filtered: Vec<&crate::logger::LogEntry> = entries
+            .iter()
+            .filter(|e| {
+                let level_ok = match self.console_min_level {
+                    1 => e.level >= crate::logger::Level::Warn,
+                    2 => e.level >= crate::logger::Level::Error,
+                    _ => true,
+                };
+                if !level_ok {
+                    return false;
+                }
+                if filter_q.is_empty() {
+                    return true;
+                }
+                e.msg.to_ascii_lowercase().contains(&filter_q)
+                    || e.tag.to_ascii_lowercase().contains(&filter_q)
+            })
+            .collect();
+
+        let mut open = self.console_open;
+        let screen = ctx.screen_rect();
+        egui::Window::new(format!("Console (~)  —  W:{warn_n}  E:{err_n}"))
+            .id(egui::Id::new("dev_console_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([screen.width().clamp(520.0, 920.0), 270.0])
+            .default_pos([12.0, (screen.height() - 290.0).max(56.0)])
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(13, 16, 24, 240))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(56, 66, 94)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (lvl, label) in [(0u8, "All"), (1, "Warn+"), (2, "Err")] {
+                        let active = self.console_min_level == lvl;
+                        let bg = if active {
+                            Color32::from_rgb(76, 96, 140)
+                        } else {
+                            Color32::from_rgb(28, 33, 48)
+                        };
+                        if ui
+                            .add(egui::Button::new(RichText::new(label).size(11.5).color(Color32::WHITE)).fill(bg))
+                            .clicked()
+                        {
+                            self.console_min_level = lvl;
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.console_filter)
+                            .desired_width(170.0)
+                            .hint_text("Filter tag / message..."),
+                    );
+                    ui.checkbox(&mut self.console_auto_scroll, "Auto-scroll");
+                    let copy_txt = if t < self.console_copied_until { "Copied" } else { "Copy" };
+                    if ui.button(copy_txt).clicked() {
+                        let dump = filtered
+                            .iter()
+                            .map(|e| format!("{} {} [{}] {}", e.time, e.level.label(), e.tag, e.msg))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ctx.copy_text(dump);
+                        self.console_copied_until = t + 1.5;
+                    }
+                    if ui.button("Clear").clicked() {
+                        crate::logger::clear_ui();
+                    }
+                });
+
+                if let Some(lp) = crate::logger::log_path() {
+                    ui.label(
+                        RichText::new(format!("File: {}  ({} shown / {} buffered)", lp.display(), filtered.len(), entries.len()))
+                            .size(10.5)
+                            .monospace()
+                            .color(Color32::from_rgb(132, 144, 172)),
+                    );
+                }
+                ui.separator();
+
+                let row_h = 17.0;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(self.console_auto_scroll)
+                    .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
+                        for idx in row_range {
+                            let e = filtered[idx];
+                            let col = match e.level {
+                                crate::logger::Level::Info => Color32::from_rgb(196, 206, 224),
+                                crate::logger::Level::Warn => Color32::from_rgb(245, 196, 81),
+                                crate::logger::Level::Error => Color32::from_rgb(248, 113, 113),
+                            };
+                            ui.label(
+                                RichText::new(format!("{} {} [{}] {}", e.time, e.level.label(), e.tag, e.msg))
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(col),
+                            );
+                        }
+                    });
+            });
+        self.console_open = open;
+    }
+}
+
+fn cover_uv(viewport: Vec2, tex_size: Vec2) -> egui::Rect {
+    let va = viewport.x / viewport.y.max(1.0);
+    let ta = tex_size.x / tex_size.y.max(1.0);
+    if va > ta {
+        let h = ta / va;
+        let pad = (1.0 - h) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+    } else {
+        let w = va / ta;
+        let pad = (1.0 - w) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+    }
+}
+
+impl eframe::App for KoiRustsuApp {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let wants_kb = ctx.wants_keyboard_input();
+        let toggle_console = ctx.input_mut(|i| {
+            let pressed_tick = i.key_pressed(egui::Key::Backtick);
+            if pressed_tick && !wants_kb {
+                i.events.retain(|ev| {
+                    !matches!(ev, egui::Event::Text(s) if matches!(s.as_str(), "`" | "~" | "ё" | "Ё"))
+                });
+                true
+            } else {
+                false
+            }
+        });
+        if toggle_console {
+            self.console_open = !self.console_open;
+        } else if self.console_open && !wants_kb && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.console_open = false;
+        }
+
+        self.poll_backend(ctx);
+        self.poll_card_scan(ctx);
+
+        let t = self.start_time.elapsed().as_secs_f32();
+        if self.animate_pose || self.auto_blink || (self.rig.is_some() && !self.db_solver.is_settled()) {
+            self.mesh_dirty = true;
+            ctx.request_repaint();
+        } else if self.is_loading_assets {
+            ctx.request_repaint();
+        }
+        if self.mesh_dirty {
+            self.rebuild_scene_meshes(t);
+        }
+
+        self.draw_top_bar(ctx);
+        self.draw_left_panel(ctx);
+        self.draw_right_panel(ctx);
+        self.draw_tag_editor_modal(ctx);
+        self.draw_console(ctx, t);
+
+        if let Some(rs) = frame.wgpu_render_state() {
+            self.draw_viewport(ctx, rs, t);
+        }
+    }
+}
