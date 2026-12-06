@@ -81,6 +81,58 @@ pub struct ExtractTextureRequest {
     pub mod_ref: Option<ModSlotRef>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ListAnimationsRequest {
+    pub action: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtractAnimationRequest {
+    pub action: String,
+    pub seq: u64,
+    pub bundle: String,
+    pub clip: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnimCatalogEntry {
+    pub name: String,
+    #[serde(default)]
+    pub name_raw: String,
+    pub category: String,
+    pub bundle: String,
+    pub clip: String,
+    #[serde(default)]
+    pub group: i32,
+    #[serde(default)]
+    pub cat_id: i32,
+    #[serde(default)]
+    pub no: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PoseFileEntry {
+    pub name: String,
+    #[serde(default)]
+    pub name_raw: String,
+    pub folder: String,
+    pub path: String,
+    #[serde(default)]
+    pub group: i32,
+    #[serde(default)]
+    pub category: i32,
+    #[serde(default)]
+    pub no: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StudioBoneEntry {
+    pub bone: String,
+    #[serde(default)]
+    pub group: i32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PartPaths {
     pub key: String,
@@ -116,6 +168,19 @@ pub struct ExtractResponse {
 pub enum BackendMsg {
     Ready(ExtractResponse),
     TextureReady { seq: u64, key: String, path: Option<String> },
+    AnimationsListed {
+        seq: u64,
+        animations: Vec<AnimCatalogEntry>,
+        studio_bones: HashMap<i32, StudioBoneEntry>,
+        poses: Vec<PoseFileEntry>,
+    },
+    AnimationExtracted {
+        seq: u64,
+        bundle: String,
+        clip: String,
+        path: Option<String>,
+        error: Option<String>,
+    },
     Error(String),
 }
 
@@ -377,6 +442,8 @@ pub fn build_request(card: &KoikatsuCard, coord_idx: usize, seq: u64) -> Extract
 enum BackendCmd {
     Card(ExtractCardRequest),
     Texture(ExtractTextureRequest),
+    ListAnimations(ListAnimationsRequest),
+    ExtractAnimation(ExtractAnimationRequest),
 }
 
 pub struct BackendWorker {
@@ -399,14 +466,21 @@ impl BackendWorker {
             let mut stdin_pipe = None;
             let mut stdout_reader = None;
 
-            while let Ok(mut cmd_item) = req_rx.recv() {
+            let mut backlog = std::collections::VecDeque::new();
+            loop {
+                let mut cmd_item = match backlog.pop_front() {
+                    Some(c) => c,
+                    None => match req_rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    },
+                };
                 if matches!(cmd_item, BackendCmd::Card(_)) {
                     while let Ok(newer) = req_rx.try_recv() {
                         if matches!(newer, BackendCmd::Card(_)) {
                             cmd_item = newer;
                         } else {
-                            cmd_item = newer;
-                            break;
+                            backlog.push_back(newer);
                         }
                     }
                 }
@@ -438,6 +512,7 @@ impl BackendWorker {
                         .arg(&cache_dir)
                         .arg("--mode")
                         .arg("server")
+                        .env("PYTHONIOENCODING", "utf-8")
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
@@ -474,6 +549,8 @@ impl BackendWorker {
                     let line = match &cmd_item {
                         BackendCmd::Card(r) => serde_json::to_string(r),
                         BackendCmd::Texture(r) => serde_json::to_string(r),
+                        BackendCmd::ListAnimations(r) => serde_json::to_string(r),
+                        BackendCmd::ExtractAnimation(r) => serde_json::to_string(r),
                     };
                     let Ok(line) = line else {
                         continue;
@@ -489,7 +566,8 @@ impl BackendWorker {
                         Ok(n) if n > 0 => {
                             let trimmed = resp_line.trim();
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                                if v.get("action").and_then(|a| a.as_str()) == Some("extract_texture") {
+                                let act = v.get("action").and_then(|a| a.as_str());
+                                if act == Some("extract_texture") {
                                     let seq = v.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
                                     let key = v.get("key").and_then(|s| s.as_str()).unwrap_or("").to_string();
                                     let path = v.get("path").and_then(|s| s.as_str()).map(|s| s.to_string());
@@ -497,6 +575,57 @@ impl BackendWorker {
                                         crate::logger::warn("backend", format!("texture not found: {key}"));
                                     }
                                     let _ = res_tx.send(BackendMsg::TextureReady { seq, key, path });
+                                    continue;
+                                } else if act == Some("list_animations") {
+                                    let seq = v.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
+                                    let animations: Vec<AnimCatalogEntry> = v
+                                        .get("animations")
+                                        .cloned()
+                                        .and_then(|x| serde_json::from_value(x).ok())
+                                        .unwrap_or_default();
+                                    let raw_sb: HashMap<String, StudioBoneEntry> = v
+                                        .get("studio_bones")
+                                        .cloned()
+                                        .and_then(|x| serde_json::from_value(x).ok())
+                                        .unwrap_or_default();
+                                    let studio_bones = raw_sb
+                                        .into_iter()
+                                        .filter_map(|(k, val)| k.parse::<i32>().ok().map(|id| (id, val)))
+                                        .collect();
+                                    let poses: Vec<PoseFileEntry> = v
+                                        .get("poses")
+                                        .cloned()
+                                        .and_then(|x| serde_json::from_value(x).ok())
+                                        .unwrap_or_default();
+                                    let _ = res_tx.send(BackendMsg::AnimationsListed {
+                                        seq,
+                                        animations,
+                                        studio_bones,
+                                        poses,
+                                    });
+                                    continue;
+                                } else if act == Some("extract_animation") {
+                                    let seq = v.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
+                                    let bundle = v.get("bundle").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                                    let clip = v.get("clip").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                                    let path = v.get("path").and_then(|s| s.as_str()).map(|s| s.to_string());
+                                    let error = v.get("error").and_then(|s| s.as_str()).map(|s| s.to_string());
+                                    let _ = res_tx.send(BackendMsg::AnimationExtracted {
+                                        seq,
+                                        bundle,
+                                        clip,
+                                        path,
+                                        error,
+                                    });
+                                    continue;
+                                } else if v.get("ok").and_then(|o| o.as_bool()) == Some(false) {
+                                    let msg = v
+                                        .get("error")
+                                        .and_then(|e| e.as_str())
+                                        .unwrap_or("Unknown backend error")
+                                        .to_string();
+                                    crate::logger::error("backend", &msg);
+                                    let _ = res_tx.send(BackendMsg::Error(msg));
                                     continue;
                                 }
                             }
@@ -554,6 +683,22 @@ impl BackendWorker {
             item_id,
             tex_col: tex_col.to_string(),
             mod_ref,
+        }));
+    }
+
+    pub fn send_list_animations(&self, seq: u64) {
+        let _ = self.req_tx.send(BackendCmd::ListAnimations(ListAnimationsRequest {
+            action: "list_animations".to_string(),
+            seq,
+        }));
+    }
+
+    pub fn send_extract_animation(&self, seq: u64, bundle: &str, clip: &str) {
+        let _ = self.req_tx.send(BackendCmd::ExtractAnimation(ExtractAnimationRequest {
+            action: "extract_animation".to_string(),
+            seq,
+            bundle: bundle.to_string(),
+            clip: clip.to_string(),
         }));
     }
 }

@@ -11,6 +11,7 @@ pub struct GpuVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub uv2: [f32; 2],
+    pub uv1: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +108,7 @@ fn push_ellipsoid(
                 normal: n.to_array(),
                 uv: [u, v],
                 uv2: [u, v],
+                uv1: [u, v],
             });
         }
     }
@@ -150,6 +152,7 @@ fn push_tapered_limb(
                 normal: (rot * n_local).to_array(),
                 uv: [u, 1.0 - t],
                 uv2: [u, 1.0 - t],
+                uv1: [u, 1.0 - t],
             });
         }
     }
@@ -169,10 +172,10 @@ pub fn build_floor_disc() -> RenderSubmesh {
     let mut verts = Vec::new();
     let mut idxs = Vec::new();
     let r = 0.65;
-    verts.push(GpuVertex { position: [-r, 0.001, -r], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0], uv2: [0.0, 0.0] });
-    verts.push(GpuVertex { position: [r, 0.001, -r], normal: [0.0, 1.0, 0.0], uv: [1.0, 0.0], uv2: [1.0, 0.0] });
-    verts.push(GpuVertex { position: [r, 0.001, r], normal: [0.0, 1.0, 0.0], uv: [1.0, 1.0], uv2: [1.0, 1.0] });
-    verts.push(GpuVertex { position: [-r, 0.001, r], normal: [0.0, 1.0, 0.0], uv: [0.0, 1.0], uv2: [0.0, 1.0] });
+    verts.push(GpuVertex { position: [-r, 0.001, -r], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0], uv2: [0.0, 0.0], uv1: [0.0, 0.0] });
+    verts.push(GpuVertex { position: [r, 0.001, -r], normal: [0.0, 1.0, 0.0], uv: [1.0, 0.0], uv2: [1.0, 0.0], uv1: [1.0, 0.0] });
+    verts.push(GpuVertex { position: [r, 0.001, r], normal: [0.0, 1.0, 0.0], uv: [1.0, 1.0], uv2: [1.0, 1.0], uv1: [1.0, 1.0] });
+    verts.push(GpuVertex { position: [-r, 0.001, r], normal: [0.0, 1.0, 0.0], uv: [0.0, 1.0], uv2: [0.0, 1.0], uv1: [0.0, 1.0] });
     idxs.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     RenderSubmesh {
         name: "floor_shadow".into(),

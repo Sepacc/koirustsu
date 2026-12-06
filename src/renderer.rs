@@ -273,6 +273,11 @@ impl SceneRenderer {
                 shader_location: 3,
                 format: wgpu::VertexFormat::Float32x2,
             },
+            wgpu::VertexAttribute {
+                offset: 40,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x2,
+            },
         ];
         let v_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<GpuVertex>() as u64,
@@ -829,15 +834,17 @@ impl SceneRenderer {
             let pr2 = pat_rep(1);
             let pr3 = pat_rep(2);
 
+            let another_ramp_srgb = sm.kind == 1 || sm.kind == 3;
+            let line_mask_srgb = sm.kind == 3;
             let has_another_ramp = sm
                 .another_ramp_path
                 .as_ref()
-                .map(|p| self.tex_cache.contains_key(&(p.clone(), false)))
+                .map(|p| self.tex_cache.contains_key(&(p.clone(), another_ramp_srgb)))
                 .unwrap_or(false);
             let has_line_mask = sm
                 .line_mask_path
                 .as_ref()
-                .map(|p| self.tex_cache.contains_key(&(p.clone(), false)))
+                .map(|p| self.tex_cache.contains_key(&(p.clone(), line_mask_srgb)))
                 .unwrap_or(false);
 
             let mat_uni = MaterialUniform {
@@ -855,7 +862,7 @@ impl SceneRenderer {
                 extra: [
                     if has_detail { 1.0 } else { 0.0 },
                     if has_alpha_mask {
-                        if sm.kind == 1 || sm.kind == 2 || sm.kind == 10 { 1.0 } else { sm.alpha_mask_chan as f32 }
+                        if sm.kind == 1 || sm.kind == 2 || sm.kind == 3 || sm.kind == 10 { 1.0 } else { sm.alpha_mask_chan as f32 }
                     } else {
                         0.0
                     },
@@ -942,13 +949,13 @@ impl SceneRenderer {
             let another_ramp_view = sm
                 .another_ramp_path
                 .as_ref()
-                .and_then(|p| self.tex_cache.get(&(p.clone(), false)))
+                .and_then(|p| self.tex_cache.get(&(p.clone(), another_ramp_srgb)))
                 .map(|t| &t.view)
                 .unwrap_or(&self.white_tex.view);
             let line_mask_view = sm
                 .line_mask_path
                 .as_ref()
-                .and_then(|p| self.tex_cache.get(&(p.clone(), false)))
+                .and_then(|p| self.tex_cache.get(&(p.clone(), line_mask_srgb)))
                 .map(|t| &t.view)
                 .unwrap_or(&self.white_tex.view);
 

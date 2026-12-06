@@ -12,11 +12,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import sys
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,6 +29,8 @@ from UnityPy.helpers.MeshHelper import MeshHandler
 
 _CATALOG_CACHE: Optional[Dict[str, Any]] = None
 _BASE_FEMALE_CACHE: Optional[Dict[str, Any]] = None
+_ANIM_CATALOG_CACHE: Optional[Dict[str, Any]] = None
+_BONE_HASH_CACHE: Optional[Dict[int, str]] = None
 _MOD_CATALOG_CACHE: Optional[Dict[str, Any]] = None
 _MODS_DIR_MTIME_NS: Optional[int] = None
 _PART_RESULT_CACHE: Dict[Tuple[str, int], Dict[str, Any]] = {}
@@ -401,18 +405,21 @@ def extract_mesh_binary(
     if not sub_groups:
         return []
 
-    # Pack vertices into binary buffer (72 bytes/vertex):
-    # pos(3f=12) + norm(3f=12) + uv0(2f=8) + uv2(2f=8) + bones(4u32=16) + weights(4f=16) = 72 bytes
+    # Pack vertices into binary buffer (72 bytes/vertex, or 80 bytes for cf_O_face with UV1 for lips):
+    # pos(3f=12) + norm(3f=12) + uv0(2f=8) + uv2(2f=8) [+ uv1(2f=8)] + bones(4u32=16) + weights(4f=16)
     vert_offset = bin_file.tell()
     normals = mh.m_Normals if len(mh.m_Normals) == vcount else [(0.0, 1.0, 0.0)] * vcount
     uvs = mh.m_UV0 if len(mh.m_UV0) == vcount else [(0.0, 0.0)] * vcount
-    # cf_O_face uses UV3 (channel 6) for _overtex3 eyeshadow; hair/others use UV1 (channel 4) for _HairGloss
+    # cf_O_face uses UV3 (channel 6) for _overtex3 eyeshadow and UV1 (channel 4) for _overtex1 lip; hair/others use UV1 (channel 4) for _HairGloss
     extra_ch = 6 if node_name == "cf_O_face" else 4
     uvs2 = get_mesh_uv_channel(mesh_obj, extra_ch) or uvs
+    has_face_uv1 = node_name == "cf_O_face"
+    uvs1 = (get_mesh_uv_channel(mesh_obj, 4) or [(0.0, 0.0)] * vcount) if has_face_uv1 else None
+    stride = 80 if has_face_uv1 else 72
     b_idx = mh.m_BoneIndices if mh.m_BoneIndices and len(mh.m_BoneIndices) == vcount else [(0, 0, 0, 0)] * vcount
     b_wgt = mh.m_BoneWeights if mh.m_BoneWeights and len(mh.m_BoneWeights) == vcount else [(1.0, 0.0, 0.0, 0.0)] * vcount
 
-    chunk = bytearray(vcount * 72)
+    chunk = bytearray(vcount * stride)
     for i in range(vcount):
         vx, vy, vz = mh.m_Vertices[i][:3]
         nx, ny, nz = normals[i][:3]
@@ -428,17 +435,32 @@ def extract_mesh_binary(
         w1 = float(bw[1]) if len(bw) > 1 else 0.0
         w2 = float(bw[2]) if len(bw) > 2 else 0.0
         w3 = float(bw[3]) if len(bw) > 3 else 0.0
-        struct.pack_into(
-            "<10f4I4f",
-            chunk,
-            i * 72,
-            float(vx), float(vy), float(vz),
-            float(nx), float(ny), float(nz),
-            float(u), float(1.0 - v),
-            float(u2), float(1.0 - v2),
-            b0, b1, b2, b3,
-            w0, w1, w2, w3,
-        )
+        if has_face_uv1:
+            u1, v1 = uvs1[i][:2]
+            struct.pack_into(
+                "<12f4I4f",
+                chunk,
+                i * 80,
+                float(vx), float(vy), float(vz),
+                float(nx), float(ny), float(nz),
+                float(u), float(1.0 - v),
+                float(u2), float(1.0 - v2),
+                float(u1), float(1.0 - v1),
+                b0, b1, b2, b3,
+                w0, w1, w2, w3,
+            )
+        else:
+            struct.pack_into(
+                "<10f4I4f",
+                chunk,
+                i * 72,
+                float(vx), float(vy), float(vz),
+                float(nx), float(ny), float(nz),
+                float(u), float(1.0 - v),
+                float(u2), float(1.0 - v2),
+                b0, b1, b2, b3,
+                w0, w1, w2, w3,
+            )
     bin_file.write(chunk)
 
     bindposes = [mat4_to_list(bp) for bp in (mesh_obj.m_BindPose or [])]
@@ -477,7 +499,7 @@ def extract_mesh_binary(
             "mesh_name": mesh_obj.m_Name,
             "vertex_count": vcount,
             "vertex_offset": vert_offset,
-            "vertex_stride": 72,
+            "vertex_stride": stride,
             "index_count": len(sub_indices),
             "index_offset": idx_offset,
             "bone_names": bone_names,
@@ -785,7 +807,7 @@ def ensure_base_female(abdata: Path, cache_dir: Path) -> Dict[str, Any]:
         try:
             with open(meta_path, "r", encoding="utf-8") as f:
                 head = f.read(64)
-            if '"version": 9' in head:
+            if '"version": 10' in head:
                 _BASE_FEMALE_CACHE = {"meta": str(meta_path), "bin": str(bin_path)}
                 return _BASE_FEMALE_CACHE
         except Exception:
@@ -901,7 +923,7 @@ def ensure_base_female(abdata: Path, cache_dir: Path) -> Dict[str, Any]:
     dynamic_bones = body_dbs + bb_dbs + head_dbs
 
     meta = {
-        "version": 9,
+        "version": 10,
         "bones": bones,
         "head_bones": head_bones,
         "colliders": colliders,
@@ -1264,7 +1286,7 @@ def resolve_part(
             return None
 
     hide_bot = (cat_no == 105 and int(row.get("Coordinate", "0") or 0) == 2)
-    want_version = 10 if primary_zip else (9 if cat_no == 100 else 8)
+    want_version = 11 if (primary_zip and cat_no == 100) else (10 if primary_zip else (10 if cat_no == 100 else 8))
     ckey = (part_key, want_version)
     if ckey in _PART_RESULT_CACHE:
         res = _PART_RESULT_CACHE[ckey]
@@ -1791,7 +1813,765 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
     }
 
 
+ANIM_CATALOG_VERSION = 3
+ANIM_CLIP_VERSION = 1
+_ENV_CACHE: Dict[str, Any] = {}
+
+
+def get_cached_env(path: Path):
+    key = str(path.resolve()).lower()
+    env = _ENV_CACHE.get(key)
+    if env is None:
+        if len(_ENV_CACHE) >= 16:
+            _ENV_CACHE.pop(next(iter(_ENV_CACHE)))
+        env = UnityPy.load(str(path))
+        _ENV_CACHE[key] = env
+    return env
+
+
+def _build_bone_hash_map(abdata: Path, cache_dir: Path) -> Dict[int, str]:
+    global _BONE_HASH_CACHE
+    if _BONE_HASH_CACHE is not None:
+        return _BONE_HASH_CACHE
+    base = ensure_base_female(abdata, cache_dir)
+    bf_json = json.loads(Path(base["meta"]).read_text(encoding="utf-8"))
+    body_bones = bf_json.get("bones", [])
+    head_bones = bf_json.get("head_bones", [])
+
+    paths = [""] * len(body_bones)
+    hmap: Dict[int, str] = {}
+
+    def register_path(full_path: str, target_bone: str):
+        parts = full_path.split("/")
+        for k in range(len(parts)):
+            sub = "/".join(parts[k:])
+            h = zlib.crc32(sub.encode("utf-8")) & 0xFFFFFFFF
+            if h not in hmap:
+                hmap[h] = target_bone
+
+    for i, b in enumerate(body_bones):
+        par = int(b.get("parent", -1))
+        name = b["name"]
+        p = f"{paths[par]}/{name}" if (par >= 0 and par < i and paths[par]) else name
+        paths[i] = p
+        register_path(p, name)
+
+    head_parent = next((p for p in paths if p.endswith("/cf_s_head")), "")
+    hpaths = [""] * len(head_bones)
+    for i, b in enumerate(head_bones):
+        par = int(b.get("parent", -1))
+        name = b["name"]
+        p = (
+            f"{hpaths[par]}/{name}"
+            if (par >= 0 and par < i and hpaths[par])
+            else (f"{head_parent}/{name}" if head_parent else name)
+        )
+        hpaths[i] = p
+        register_path(p, name)
+
+    _BONE_HASH_CACHE = hmap
+    return hmap
+
+
+def _scan_studio_dat_poses(abdata: Path) -> List[Dict[str, Any]]:
+    pose_root = abdata.parent / "UserData" / "studio" / "pose"
+    if not pose_root.exists():
+        return []
+    out: List[Dict[str, Any]] = []
+    for p in sorted(pose_root.rglob("*.dat")):
+        name = p.stem
+        group = -1
+        category = -1
+        no = -1
+        try:
+            with open(p, "rb") as f:
+                raw = f.read(512)
+            pos = 0
+
+            def r7():
+                nonlocal pos
+                v = 0
+                s = 0
+                while pos < len(raw):
+                    b = raw[pos]
+                    pos += 1
+                    v |= (b & 0x7F) << s
+                    if not (b & 0x80):
+                        return v
+                    s += 7
+                return 0
+
+            hlen = r7()
+            hdr = raw[pos : pos + hlen].decode("utf-8", "replace")
+            pos += hlen
+            if hdr == "【pose】" and pos + 8 <= len(raw):
+                pos += 8  # version + sex
+                nlen = r7()
+                if pos + nlen <= len(raw):
+                    nm = raw[pos : pos + nlen].decode("utf-8", "replace").strip()
+                    pos += nlen
+                    if nm:
+                        name = nm
+                    if pos + 12 <= len(raw):
+                        group, category, no = struct.unpack_from("<3i", raw, pos)
+        except Exception:
+            pass
+        rel_folder = str(p.parent.relative_to(pose_root)).replace("\\", "/")
+        if rel_folder == ".":
+            rel_folder = ""
+        out.append({
+            "name": name,
+            "folder": rel_folder,
+            "path": str(p),
+            "group": group,
+            "category": category,
+            "no": no,
+        })
+    return out
+
+
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_CYR_RE = re.compile(r"[\u0400-\u04ff]")
+_FW_TRANS = str.maketrans(
+    "０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ",
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+)
+
+
+def _read_xunity_txt(path: Path, out: Dict[str, str], skip_cyrillic: bool = False):
+    try:
+        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith(("#", "//", ";", "r:", "sr:")):
+                continue
+            if "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.replace(r"\n", "\n").strip()
+            v = v.replace(r"\n", "\n").strip()
+            if not k or not v or _CJK_RE.search(v):
+                continue
+            if skip_cyrillic and _CYR_RE.search(v):
+                continue
+            out[k] = v
+    except Exception:
+        pass
+
+
+def _load_anim_translations(abdata: Path, cache_dir: Path) -> Dict[str, str]:
+    tr: Dict[str, str] = {}
+    t_root = abdata.parent / "BepInEx" / "Translation"
+    if (t_root / "ru" / "Text").exists():
+        for txt in sorted((t_root / "ru" / "Text").glob("*.txt")):
+            _read_xunity_txt(txt, tr, skip_cyrillic=True)
+    if (t_root / "en" / "Text").exists():
+        for txt in sorted((t_root / "en" / "Text").glob("*.txt")):
+            _read_xunity_txt(txt, tr, skip_cyrillic=False)
+
+    builtin = Path(__file__).resolve().parent.parent / "assets" / "anim_translations.txt"
+    if builtin.exists():
+        _read_xunity_txt(builtin, tr, skip_cyrillic=False)
+
+    custom = cache_dir / "anim_translations_custom.txt"
+    if custom.exists():
+        _read_xunity_txt(custom, tr, skip_cyrillic=False)
+    return tr
+
+
+def _translate_anim_label(text: str, tr_map: Dict[str, str], missing: Optional[set] = None) -> str:
+    if not text:
+        return text
+    if text in tr_map:
+        return tr_map[text]
+    norm = text.translate(_FW_TRANS)
+    if norm in tr_map:
+        return tr_map[norm]
+    if _CJK_RE.search(norm):
+        m = re.match(r"^(.+?)(\d+)$", norm)
+        if m:
+            base_en = tr_map.get(m.group(1).strip())
+            if base_en and not _CJK_RE.search(base_en):
+                return f"{base_en} {m.group(2)}"
+        if missing is not None:
+            missing.add(text)
+    return text
+
+
+def _index_bundle_anim_controllers(abdata: Path, bundle_rel: str, cache: Dict[str, Any]):
+    key = bundle_rel.lower()
+    if key in cache:
+        return cache[key]
+    p = abdata / bundle_rel
+    if not p.exists():
+        cache[key] = ({}, {}, {})
+        return cache[key]
+    try:
+        env = get_cached_env(p)
+        pid_to_name: Dict[int, str] = {}
+        name_to_pids: Dict[str, List[int]] = {}
+        for o in env.objects:
+            if o.type.name == "AnimationClip":
+                cn = getattr(o.read(), "m_Name", "")
+                if cn:
+                    pid_to_name[o.path_id] = cn
+                    name_to_pids.setdefault(cn, []).append(o.path_id)
+        ctrl_map: Dict[str, Dict[str, List[Tuple[str, int]]]] = {}
+        for o in env.objects:
+            if o.type.name == "AnimatorController":
+                tt = o.read_typetree()
+                cname = tt.get("m_Name", "")
+                tos = dict(tt.get("m_TOS", []))
+                clips_arr = tt.get("m_AnimationClips", [])
+                st_map: Dict[str, List[Tuple[str, int]]] = {}
+                for sm in tt.get("m_Controller", {}).get("m_StateMachineArray", []):
+                    sd = sm.get("data", sm)
+                    for st in sd.get("m_StateConstantArray", []):
+                        std = st.get("data", st)
+                        snm = tos.get(std.get("m_NameID"), "")
+                        short_snm = snm.rsplit(".", 1)[-1] if snm else ""
+                        if not short_snm:
+                            continue
+                        out: List[Tuple[str, int]] = []
+                        seen_pids = set()
+                        for bt in std.get("m_BlendTreeConstantArray", []):
+                            btd = bt.get("data", bt)
+                            for nd in btd.get("m_NodeArray", []):
+                                ndd = nd.get("data", nd)
+                                cid = ndd.get("m_ClipID", -1)
+                                if 0 <= cid < len(clips_arr):
+                                    pid = clips_arr[cid]["m_PathID"]
+                                    clp = pid_to_name.get(pid, "")
+                                    if clp and pid not in seen_pids:
+                                        seen_pids.add(pid)
+                                        out.append((clp, pid))
+                        if out:
+                            st_map[short_snm] = out
+                if cname:
+                    ctrl_map[cname] = st_map
+        cache[key] = (ctrl_map, name_to_pids, pid_to_name)
+    except Exception:
+        cache[key] = ({}, {}, {})
+    return cache[key]
+
+
+def _pick_preferred_clip(cands: List[Tuple[str, int]], name_to_pids: Dict[str, List[int]]) -> str:
+    chosen_name, chosen_pid = cands[0]
+    for cn, pid in cands:
+        if cn.endswith("_M") or cn.startswith("M_"):
+            chosen_name, chosen_pid = cn, pid
+            break
+    if len(name_to_pids.get(chosen_name, [])) > 1:
+        return f"{chosen_name}#{chosen_pid}"
+    return chosen_name
+
+
+def _resolve_studio_clip_name(
+    abdata: Path,
+    bundle_rel: str,
+    ctrl_name: str,
+    state_or_clip: str,
+    cache: Dict[str, Any],
+) -> str:
+    ctrl_map, name_to_pids, _ = _index_bundle_anim_controllers(abdata, bundle_rel, cache)
+    cand_names = [
+        state_or_clip,
+        f"{state_or_clip}_M",
+        f"{state_or_clip}_L",
+        f"{state_or_clip}_S",
+        f"M_{state_or_clip}",
+        f"M_{state_or_clip}1",
+        f"L_{state_or_clip}",
+        f"L_{state_or_clip}1",
+        f"S_{state_or_clip}",
+        f"S_{state_or_clip}1",
+        f"{state_or_clip}1",
+    ]
+    if "_OUT_A" in state_or_clip:
+        alt = state_or_clip.replace("_OUT_A", "_M_OUT_A")
+        cand_names.extend([f"M_{alt}", f"L_{alt}", f"S_{alt}", alt])
+
+    st_map = ctrl_map.get(ctrl_name, {}) if ctrl_name else {}
+    for cand in cand_names:
+        if cand in st_map and st_map[cand]:
+            return _pick_preferred_clip(st_map[cand], name_to_pids)
+
+    for cand in cand_names:
+        pids = name_to_pids.get(cand)
+        if pids:
+            return f"{cand}#{pids[0]}" if len(pids) > 1 else cand
+
+    for other_st_map in ctrl_map.values():
+        for cand in cand_names:
+            if cand in other_st_map and other_st_map[cand]:
+                return _pick_preferred_clip(other_st_map[cand], name_to_pids)
+    return state_or_clip
+
+
+def ensure_anim_catalog(abdata: Path, cache_dir: Path) -> Dict[str, Any]:
+    global _ANIM_CATALOG_CACHE
+    cat_path = cache_dir / "anim_catalog.json"
+    if _ANIM_CATALOG_CACHE is None and cat_path.exists():
+        try:
+            data = json.loads(cat_path.read_text(encoding="utf-8"))
+            if data.get("version") == ANIM_CATALOG_VERSION and len(data.get("animations", [])) > 0:
+                _ANIM_CATALOG_CACHE = data
+        except Exception:
+            _ANIM_CATALOG_CACHE = None
+
+    if _ANIM_CATALOG_CACHE is None:
+        animations: List[Dict[str, Any]] = []
+        seen_entry_keys = set()
+        seen_bundle_clips = set()
+        studio_bones: Dict[str, Dict[str, Any]] = {}
+        ctrl_idx_cache: Dict[str, Tuple[Dict[str, Dict[str, List[str]]], set]] = {}
+
+        # 1. Custom Maker poses (customscenelist.unity3d)
+        cscene = abdata / "custom" / "customscenelist.unity3d"
+        if cscene.exists():
+            try:
+                env = get_cached_env(cscene)
+                for o in env.objects:
+                    if o.type.name != "MonoBehaviour":
+                        continue
+                    tt = o.read_typetree()
+                    if tt.get("m_Name") in ("cus_pose", "cus_pose_trial"):
+                        for row in tt.get("list", []):
+                            cols = row.get("list", [])
+                            if len(cols) >= 5 and cols[1].endswith(".unity3d") and cols[4]:
+                                bdl = cols[1].replace("\\", "/")
+                                clp = cols[4]
+                                key = (-1, -1, -1, bdl.lower(), clp)
+                                if key not in seen_entry_keys:
+                                    seen_entry_keys.add(key)
+                                    seen_bundle_clips.add((bdl.lower(), clp))
+                                    animations.append({
+                                        "name": cols[3] or clp,
+                                        "category": "Maker",
+                                        "bundle": bdl,
+                                        "clip": clp,
+                                        "group": -1,
+                                        "cat_id": -1,
+                                        "no": int(cols[0]) if cols[0].isdigit() else -1,
+                                    })
+            except Exception:
+                pass
+
+        # 2. Studio info tables (Bone_*, AnimeGroup_*, AnimeCategory_*, Anime_*, HAnime_*)
+        studio_groups: Dict[int, str] = {}
+        studio_cats: Dict[Tuple[int, int], str] = {}
+        raw_animes: List[Tuple[int, int, int, str, str, str, str]] = []
+        for ip in sorted((abdata / "studio" / "info").glob("*.unity3d")) if (abdata / "studio" / "info").exists() else []:
+            try:
+                env = get_cached_env(ip)
+                for o in env.objects:
+                    if o.type.name != "MonoBehaviour":
+                        continue
+                    tt = o.read_typetree()
+                    nm = tt.get("m_Name", "")
+                    rows = tt.get("list", [])
+                    if nm.startswith("Bone_"):
+                        for r in rows[1:]:
+                            cols = r.get("list", [])
+                            if len(cols) >= 4 and cols[0].isdigit() and cols[1]:
+                                studio_bones[cols[0]] = {
+                                    "bone": cols[1],
+                                    "group": int(cols[3]) if cols[3].lstrip("-").isdigit() else -1,
+                                }
+                    elif nm.startswith("AnimeGroup_"):
+                        for r in rows[1:]:
+                            cols = r.get("list", [])
+                            if len(cols) >= 2 and cols[0].lstrip("-").isdigit():
+                                studio_groups[int(cols[0])] = cols[1]
+                    elif nm.startswith("AnimeCategory_"):
+                        parts = nm.split("_")
+                        if len(parts) >= 3 and parts[2].isdigit():
+                            g_id = int(parts[2])
+                            for r in rows[1:]:
+                                cols = r.get("list", [])
+                                if len(cols) >= 2 and cols[0].isdigit():
+                                    studio_cats[(g_id, int(cols[0]))] = cols[1]
+                    elif nm.startswith("Anime_") and "_" in nm[6:]:
+                        for r in rows[2:]:
+                            cols = r.get("list", [])
+                            if len(cols) >= 7 and cols[0].isdigit() and cols[4].endswith(".unity3d") and cols[6]:
+                                raw_animes.append((
+                                    int(cols[1]) if cols[1].lstrip("-").isdigit() else 0,
+                                    int(cols[2]) if cols[2].lstrip("-").isdigit() else 0,
+                                    int(cols[0]),
+                                    cols[3] or cols[6],
+                                    cols[4].replace("\\", "/"),
+                                    cols[5],
+                                    cols[6],
+                                ))
+                    elif nm.startswith("HAnime_") and "_" in nm[7:]:
+                        for r in rows[2:]:
+                            cols = r.get("list", [])
+                            if len(cols) >= 9 and cols[0].isdigit():
+                                bdl = (cols[6] or cols[4]).replace("\\", "/")
+                                ctrl = cols[7] or cols[5]
+                                st = cols[8]
+                                if bdl.endswith(".unity3d") and st and "/male/" not in bdl.lower():
+                                    raw_animes.append((
+                                        int(cols[1]) if cols[1].lstrip("-").isdigit() else 0,
+                                        int(cols[2]) if cols[2].lstrip("-").isdigit() else 0,
+                                        int(cols[0]),
+                                        cols[3] or st,
+                                        bdl,
+                                        ctrl,
+                                        st,
+                                    ))
+            except Exception:
+                pass
+
+        for g_id, c_id, no, dname, bdl, ctrl_nm, state_or_clp in raw_animes:
+            resolved_clp = _resolve_studio_clip_name(abdata, bdl, ctrl_nm, state_or_clp, ctrl_idx_cache)
+            g_lbl = studio_groups.get(g_id, f"Group {g_id}")
+            c_lbl = studio_cats.get((g_id, c_id), f"Cat {c_id}")
+            key = (g_id, c_id, no, bdl.lower(), resolved_clp)
+            if key not in seen_entry_keys:
+                seen_entry_keys.add(key)
+                seen_bundle_clips.add((bdl.lower(), resolved_clp))
+                animations.append({
+                    "name": dname,
+                    "category": f"{g_lbl} / {c_lbl}",
+                    "bundle": bdl,
+                    "clip": resolved_clp,
+                    "group": g_id,
+                    "cat_id": c_id,
+                    "no": no,
+                })
+
+        # 3. Any extra AnimationClips in custompose*, studio/anime*, action/animator*
+        extra_dirs = [
+            ("Maker", sorted((abdata / "custom").glob("custompose*.unity3d")) if (abdata / "custom").exists() else []),
+            ("Studio", sorted((abdata / "studio" / "anime").glob("*.unity3d")) if (abdata / "studio" / "anime").exists() else []),
+            ("Action", sorted((abdata / "action" / "animator").glob("*.unity3d")) if (abdata / "action" / "animator").exists() else []),
+        ]
+        for cat_lbl, files in extra_dirs:
+            for fp in files:
+                rel_b = str(fp.relative_to(abdata)).replace("\\", "/")
+                try:
+                    env = get_cached_env(fp)
+                    for o in env.objects:
+                        if o.type.name != "AnimationClip":
+                            continue
+                        clp = getattr(o.read(), "m_Name", "")
+                        if not clp:
+                            continue
+                        if (rel_b.lower(), clp) not in seen_bundle_clips:
+                            seen_bundle_clips.add((rel_b.lower(), clp))
+                            animations.append({
+                                "name": clp,
+                                "category": f"{cat_lbl} ({fp.stem})",
+                                "bundle": rel_b,
+                                "clip": clp,
+                                "group": -1,
+                                "cat_id": -1,
+                                "no": -1,
+                            })
+                except Exception:
+                    pass
+
+        _ANIM_CATALOG_CACHE = {
+            "version": ANIM_CATALOG_VERSION,
+            "animations": animations,
+            "studio_bones": studio_bones,
+        }
+        if animations:
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cat_path.write_text(json.dumps(_ANIM_CATALOG_CACHE, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+    tr_map = _load_anim_translations(abdata, cache_dir)
+    missing_cjk: set = set()
+    translated_anims: List[Dict[str, Any]] = []
+    for a in _ANIM_CATALOG_CACHE.get("animations", []):
+        item = dict(a)
+        raw_name = item.get("name", "")
+        item["name_raw"] = raw_name
+        item["name"] = _translate_anim_label(raw_name, tr_map, missing_cjk)
+        cat_parts = [
+            _translate_anim_label(part.strip(), tr_map, missing_cjk)
+            for part in item.get("category", "").split(" / ")
+            if part.strip()
+        ]
+        if cat_parts:
+            item["category"] = " / ".join(cat_parts)
+        translated_anims.append(item)
+
+    raw_poses = _scan_studio_dat_poses(abdata)
+    translated_poses: List[Dict[str, Any]] = []
+    for p in raw_poses:
+        item = dict(p)
+        raw_name = item.get("name", "")
+        item["name_raw"] = raw_name
+        item["name"] = _translate_anim_label(raw_name, tr_map, missing_cjk)
+        if item.get("folder"):
+            fparts = [
+                _translate_anim_label(part, tr_map, missing_cjk)
+                for part in item["folder"].split("/")
+            ]
+            item["folder"] = "/".join(fparts)
+        translated_poses.append(item)
+
+    missing_path = cache_dir / "untranslated_anims.txt"
+    try:
+        if missing_cjk:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            missing_lines = [
+                "# Add translations in Original=English and copy/move to anim_translations_custom.txt",
+                *[f"{s}=" for s in sorted(missing_cjk)],
+            ]
+            missing_path.write_text("\n".join(missing_lines) + "\n", encoding="utf-8")
+        elif missing_path.exists():
+            missing_path.unlink()
+    except Exception:
+        pass
+
+    return {
+        "version": ANIM_CATALOG_VERSION,
+        "animations": translated_anims,
+        "studio_bones": _ANIM_CATALOG_CACHE.get("studio_bones", {}),
+        "poses": translated_poses,
+    }
+
+
+def _decode_streamed_clip(streamed_clip) -> List[Tuple[float, List[Tuple[int, Tuple[float, float, float, float]]]]]:
+    u32 = list(streamed_clip.data)
+    frames: List[Tuple[float, List[Tuple[int, Tuple[float, float, float, float]]]]] = []
+    pos = 0
+    n = len(u32)
+    while pos + 2 <= n:
+        t = struct.unpack("<f", struct.pack("<I", u32[pos]))[0]
+        cnt = int(u32[pos + 1])
+        pos += 2
+        entries: List[Tuple[int, Tuple[float, float, float, float]]] = []
+        if pos + cnt * 5 > n:
+            break
+        for _ in range(cnt):
+            cidx = int(u32[pos])
+            c0, c1, c2, c3 = struct.unpack("<4f", struct.pack("<4I", *u32[pos + 1 : pos + 5]))
+            entries.append((cidx, (c0, c1, c2, c3)))
+            pos += 5
+        frames.append((t, entries))
+    return frames
+
+
+def _eval_streamed_at(frames, curve_count: int, target_times: List[float]) -> List[List[float]]:
+    """Evaluate all StreamedClip curves across `target_times` in a single forward sweep."""
+    if curve_count <= 0:
+        return []
+    n_t = len(target_times)
+    out = [[0.0] * n_t for _ in range(curve_count)]
+    if not frames:
+        return out
+
+    # Gather keyframe lists only once: (t, (d, c, b, a)) per curve
+    curve_keys: List[List[Tuple[float, Tuple[float, float, float, float]]]] = [[] for _ in range(curve_count)]
+    for ft, entries in frames:
+        for cidx, coeff in entries:
+            if 0 <= cidx < curve_count:
+                curve_keys[cidx].append((ft, coeff))
+
+    import bisect
+    for cidx in range(curve_count):
+        keys = curve_keys[cidx]
+        if not keys:
+            continue
+        ktimes = [k[0] for k in keys]
+        dst = out[cidx]
+        for fi, t in enumerate(target_times):
+            pos = bisect.bisect_right(ktimes, t) - 1
+            if pos < 0:
+                dst[fi] = keys[0][1][3]
+            else:
+                kt, (d, c, b, a) = keys[pos]
+                if abs(kt) > 1e6 or pos + 1 >= len(keys):
+                    dst[fi] = a
+                else:
+                    dt = t - kt
+                    dst[fi] = ((d * dt + c) * dt + b) * dt + a
+    return out
+
+
+def extract_animation_clip(
+    abdata: Path,
+    cache_dir: Path,
+    bundle_rel: str,
+    clip_name: str,
+) -> Optional[str]:
+    h = hashlib.sha1(f"v{ANIM_CLIP_VERSION}:{bundle_rel}:{clip_name}".encode("utf-8")).hexdigest()[:16]
+    anim_dir = cache_dir / "anims"
+    anim_dir.mkdir(parents=True, exist_ok=True)
+    out_path = anim_dir / f"{h}.json"
+    if out_path.exists():
+        return str(out_path)
+
+    bdl_path = abdata / bundle_rel
+    if not bdl_path.exists():
+        return None
+    hmap = _build_bone_hash_map(abdata, cache_dir)
+    env = get_cached_env(bdl_path)
+
+    target_pid: Optional[int] = None
+    base_clip_name = clip_name
+    if "#" in clip_name:
+        head, tail = clip_name.rsplit("#", 1)
+        if tail.lstrip("-").isdigit():
+            target_pid = int(tail)
+            base_clip_name = head
+
+    clip_obj = None
+    fallback_cands = (
+        base_clip_name,
+        f"{base_clip_name}_M",
+        f"{base_clip_name}_L",
+        f"{base_clip_name}_S",
+        f"M_{base_clip_name}",
+        f"M_{base_clip_name}1",
+    )
+    clips_by_name: Dict[str, Any] = {}
+    for o in env.objects:
+        if o.type.name == "AnimationClip":
+            if target_pid is not None and o.path_id == target_pid:
+                clip_obj = o.read()
+                break
+            rd = o.read()
+            nm = getattr(rd, "m_Name", "")
+            if target_pid is None and nm == base_clip_name:
+                clip_obj = rd
+                break
+            if nm in fallback_cands and nm not in clips_by_name:
+                clips_by_name[nm] = rd
+    if clip_obj is None:
+        for cand in fallback_cands:
+            if cand in clips_by_name:
+                clip_obj = clips_by_name[cand]
+                break
+    if clip_obj is None:
+        return None
+
+    mc = clip_obj.m_MuscleClip
+    cd = mc.m_Clip.data
+    sc = cd.m_StreamedClip
+    dc = cd.m_DenseClip
+    cc = cd.m_ConstantClip
+    duration = float(getattr(mc, "m_StopTime", 0.0) or 0.0)
+    loop_time = bool(getattr(mc, "m_LoopTime", False))
+
+    if duration <= 1e-4:
+        fps = 30.0
+        target_times = [0.0]
+    else:
+        fps = min(30.0, 450.0 / duration) if duration > 15.0 else 30.0
+        n_frames = max(2, int(round(duration * fps)) + 1)
+        target_times = [(duration * i) / (n_frames - 1) for i in range(n_frames)]
+    n_frames = len(target_times)
+
+    sc_cnt = int(sc.curveCount)
+    dc_cnt = int(dc.m_CurveCount)
+    cc_data = list(cc.data)
+    sc_samples = _eval_streamed_at(_decode_streamed_clip(sc), sc_cnt, target_times)
+
+    dc_samples: List[List[float]] = []
+    if dc_cnt > 0 and dc.m_FrameCount > 0 and dc.m_SampleArray:
+        arr = list(dc.m_SampleArray)
+        begin_t = float(dc.m_BeginTime)
+        dc_rate = float(dc.m_SampleRate)
+        dc_frames = int(dc.m_FrameCount)
+        dc_samples = [[0.0] * n_frames for _ in range(dc_cnt)]
+        for fi, t in enumerate(target_times):
+            ft = (t - begin_t) * dc_rate
+            f0 = max(0, min(dc_frames - 1, int(ft)))
+            f1 = max(0, min(dc_frames - 1, f0 + 1))
+            alpha = max(0.0, min(1.0, ft - f0))
+            base0 = f0 * dc_cnt
+            base1 = f1 * dc_cnt
+            for di in range(dc_cnt):
+                v0 = arr[base0 + di]
+                v1 = arr[base1 + di]
+                dc_samples[di][fi] = v0 + (v1 - v0) * alpha
+
+    def get_curve_series(idx: int) -> List[float]:
+        if idx < sc_cnt:
+            return sc_samples[idx]
+        elif idx < sc_cnt + dc_cnt:
+            di = idx - sc_cnt
+            return dc_samples[di] if di < len(dc_samples) else [0.0] * n_frames
+        else:
+            ci = idx - sc_cnt - dc_cnt
+            val = float(cc_data[ci]) if 0 <= ci < len(cc_data) else 0.0
+            return [val] * n_frames
+
+    def compress_vec(frames_list: List[List[float]]) -> List[List[float]]:
+        if not frames_list:
+            return []
+        f0 = frames_list[0]
+        if all(all(abs(x - y) < 1e-4 for x, y in zip(row, f0)) for row in frames_list[1:]):
+            return [[round(x, 6) for x in f0]]
+        return [[round(x, 6) for x in row] for row in frames_list]
+
+    gb = clip_obj.m_ClipBindingConstant.genericBindings
+    bone_tracks: Dict[str, Dict[str, List[List[float]]]] = {}
+    unique_paths = set()
+    matched_paths = set()
+    off = 0
+    for b in gb:
+        attr = int(b.attribute)
+        width = 3 if attr in (1, 3) else (4 if attr == 2 else 1)
+        if int(b.typeID) == 4 and attr in (1, 2, 3):
+            ph = int(b.path)
+            unique_paths.add(ph)
+            bname = hmap.get(ph)
+            if bname:
+                matched_paths.add(ph)
+                series = [get_curve_series(off + k) for k in range(width)]
+                frames_vec = [[series[k][fi] for k in range(width)] for fi in range(n_frames)]
+                tr = bone_tracks.setdefault(bname, {})
+                if attr == 1:
+                    tr["pos"] = compress_vec(frames_vec)
+                elif attr == 2:
+                    # Normalize quaternions per frame
+                    qframes = []
+                    for q in frames_vec:
+                        ql = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) ** 0.5
+                        qframes.append([c / ql for c in q] if ql > 1e-6 else [0.0, 0.0, 0.0, 1.0])
+                    tr["rot"] = compress_vec(qframes)
+                elif attr == 3:
+                    tr["scale"] = compress_vec(frames_vec)
+        off += width
+
+    tracks_list = []
+    for bname, tr in bone_tracks.items():
+        tracks_list.append({
+            "bone": bname,
+            "pos": tr.get("pos", []),
+            "rot": tr.get("rot", []),
+            "scale": tr.get("scale", []),
+        })
+
+    payload = {
+        "name": clip_name,
+        "bundle": bundle_rel,
+        "duration": round(duration, 6),
+        "fps": round(fps, 3),
+        "frame_count": n_frames,
+        "loop_time": loop_time,
+        "tracks": tracks_list,
+        "total_binding_paths": len(unique_paths),
+        "matched_binding_paths": len(matched_paths),
+    }
+    out_path.write_text(json.dumps(payload), encoding="utf-8")
+    return str(out_path)
+
+
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--abdata", required=True)
     parser.add_argument("--cache", required=True)
@@ -1848,12 +2628,46 @@ def main():
                         }),
                         flush=True,
                     )
+                elif req.get("action") == "list_animations":
+                    cat = ensure_anim_catalog(abdata, cache_dir)
+                    print(
+                        json.dumps({
+                            "ok": True,
+                            "action": "list_animations",
+                            "seq": seq,
+                            "animations": cat.get("animations", []),
+                            "studio_bones": cat.get("studio_bones", {}),
+                            "poses": cat.get("poses", []),
+                        }),
+                        flush=True,
+                    )
+                elif req.get("action") == "extract_animation":
+                    p = extract_animation_clip(
+                        abdata,
+                        cache_dir,
+                        str(req.get("bundle", "")),
+                        str(req.get("clip", "")),
+                    )
+                    print(
+                        json.dumps({
+                            "ok": p is not None,
+                            "action": "extract_animation",
+                            "seq": seq,
+                            "bundle": str(req.get("bundle", "")),
+                            "clip": str(req.get("clip", "")),
+                            "path": p,
+                            "error": None if p is not None else "AnimationClip not found",
+                        }),
+                        flush=True,
+                    )
                 else:
                     res = handle_extract_card(abdata, cache_dir, req)
                     res["seq"] = seq
                     print(json.dumps(res), flush=True)
             except Exception as e:
-                print(json.dumps({"ok": False, "error": str(e)}), flush=True)
+                act = req.get("action") if isinstance(locals().get("req"), dict) else None
+                sq = req.get("seq", 0) if isinstance(locals().get("req"), dict) else 0
+                print(json.dumps({"ok": False, "action": act, "seq": sq, "error": str(e)}), flush=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,9 @@
 //! Main eframe application & modern minimal Koikatsu-inspired UI.
 
-use crate::backend::{build_request, find_project_paths, BackendMsg, BackendWorker};
+use crate::backend::{
+    build_request, find_project_paths, AnimCatalogEntry, BackendMsg, BackendWorker,
+    PoseFileEntry, StudioBoneEntry,
+};
 use crate::card::{
     load_card, peek_card_meta, KoikatsuCard, BODY_SHAPE_NAMES, CLOTH_SLOT_NAMES,
     COORDINATE_NAMES, FACE_SHAPE_NAMES,
@@ -8,6 +11,7 @@ use crate::card::{
 use crate::db::{
     list_direct_subfolders, CardDatabase, CardEntry, CardFilterSpec, FilterState, FolderTile,
 };
+use crate::pose::{load_studio_pose, LoadedAnimation, StudioPose};
 use crate::procedural::{build_floor_disc, build_procedural_character};
 use crate::renderer::{CameraState, SceneRenderer};
 use crate::rig::{DynamicBoneSolver, PoseParams, RigAssets};
@@ -143,6 +147,28 @@ pub struct KoiRustsuApp {
     console_min_level: u8,
     console_auto_scroll: bool,
     console_copied_until: f32,
+
+    // Koikatsu Animations & Studio (.dat) Poses
+    anim_catalog: Vec<AnimCatalogEntry>,
+    anim_categories: Vec<String>,
+    studio_bones: Arc<HashMap<i32, StudioBoneEntry>>,
+    studio_pose_files: Vec<PoseFileEntry>,
+    anim_catalog_requested: bool,
+    anim_search: String,
+    anim_cat_idx: usize,
+    pose_search: String,
+    anim_tab_poses: bool,
+    active_anim: Option<Arc<LoadedAnimation>>,
+    active_anim_key: Option<(String, String)>,
+    anim_playing: bool,
+    anim_loop: bool,
+    anim_speed: f32,
+    anim_time: f32,
+    last_anim_step_t: f32,
+    anim_loading_status: String,
+    active_studio_pose: Option<Arc<StudioPose>>,
+    active_pose_path: Option<String>,
+    pending_anim_seek_norm: Option<((String, String), f32)>,
 }
 
 fn feather_icon<'a>(src: egui::ImageSource<'a>, size: f32, tint: Color32) -> egui::Image<'a> {
@@ -399,10 +425,34 @@ impl KoiRustsuApp {
             console_min_level: 0,
             console_auto_scroll: true,
             console_copied_until: 0.0,
+            anim_catalog: Vec::new(),
+            anim_categories: vec!["All".to_string()],
+            studio_bones: Arc::new(HashMap::new()),
+            studio_pose_files: Vec::new(),
+            anim_catalog_requested: false,
+            anim_search: String::new(),
+            anim_cat_idx: 0,
+            pose_search: String::new(),
+            anim_tab_poses: false,
+            active_anim: None,
+            active_anim_key: None,
+            anim_playing: true,
+            anim_loop: true,
+            anim_speed: 1.0,
+            anim_time: 0.0,
+            last_anim_step_t: 0.0,
+            anim_loading_status: String::new(),
+            active_studio_pose: None,
+            active_pose_path: None,
+            pending_anim_seek_norm: None,
         };
 
         app.scan_selected_folder();
         app.trigger_backend_extract();
+        if app.abdata_dir.exists() {
+            app.anim_catalog_requested = true;
+            app.backend.send_list_animations(app.request_seq);
+        }
         app
     }
 
@@ -457,6 +507,7 @@ impl KoiRustsuApp {
         }
         style.spacing.item_spacing = Vec2::new(7.0, 6.0);
         style.spacing.button_padding = Vec2::new(9.0, 5.0);
+        style.spacing.combo_height = 280.0;
         ctx.set_style(style);
     }
 
@@ -741,6 +792,82 @@ impl KoiRustsuApp {
                         ctx.request_repaint();
                     }
                 }
+                BackendMsg::AnimationsListed {
+                    seq: _,
+                    animations,
+                    studio_bones,
+                    poses,
+                } => {
+                    let mut cats: BTreeSet<String> = BTreeSet::new();
+                    for a in &animations {
+                        if !a.category.is_empty() {
+                            cats.insert(a.category.clone());
+                        }
+                    }
+                    let mut cat_list = vec!["All".to_string()];
+                    cat_list.extend(cats);
+                    self.anim_categories = cat_list;
+                    if self.anim_cat_idx >= self.anim_categories.len() {
+                        self.anim_cat_idx = 0;
+                    }
+                    self.anim_catalog = animations;
+                    self.studio_bones = Arc::new(studio_bones);
+                    self.studio_pose_files = poses;
+                    self.anim_loading_status = format!(
+                        "{} clips, {} .dat poses",
+                        self.anim_catalog.len(),
+                        self.studio_pose_files.len()
+                    );
+                    ctx.request_repaint();
+                }
+                BackendMsg::AnimationExtracted {
+                    seq: _,
+                    bundle,
+                    clip,
+                    path,
+                    error,
+                } => {
+                    if let Some(p) = path {
+                        match LoadedAnimation::load_json(Path::new(&p)) {
+                            Ok(loaded) => {
+                                let dur = loaded.duration.max(0.0);
+                                let matched = loaded.matched_binding_paths;
+                                let total = loaded.total_binding_paths;
+                                let disp_name = self
+                                    .anim_catalog
+                                    .iter()
+                                    .find(|e| e.bundle == bundle && e.clip == clip)
+                                    .map(|e| e.name.clone())
+                                    .unwrap_or_else(|| loaded.name.clone());
+                                self.active_anim = Some(Arc::new(loaded));
+                                self.active_anim_key = Some((bundle.clone(), clip.clone()));
+                                if let Some(((pb, pc), norm)) = self.pending_anim_seek_norm.take() {
+                                    if pb == bundle && pc == clip {
+                                        self.anim_time = if dur > 1e-4 { norm.fract().abs() * dur } else { 0.0 };
+                                        self.anim_playing = false;
+                                    } else {
+                                        self.anim_time = 0.0;
+                                        self.anim_playing = true;
+                                    }
+                                } else {
+                                    self.anim_time = 0.0;
+                                    self.anim_playing = true;
+                                }
+                                self.anim_loading_status = format!("{disp_name} ({matched}/{total} bones)");
+                                self.mesh_dirty = true;
+                                ctx.request_repaint();
+                            }
+                            Err(e) => {
+                                crate::logger::error("anim", format!("load clip json failed ({p}): {e}"));
+                                self.anim_loading_status = format!("Clip err: {e}");
+                            }
+                        }
+                    } else {
+                        let msg = error.unwrap_or_else(|| "extract failed".to_string());
+                        crate::logger::error("anim", format!("extract animation {bundle}/{clip} failed: {msg}"));
+                        self.anim_loading_status = format!("Clip err: {msg}");
+                    }
+                }
                 BackendMsg::Error(e) => {
                     crate::logger::error(
                         "backend",
@@ -812,6 +939,83 @@ impl KoiRustsuApp {
             eyebrow_ptn: self.eyebrow_ptn,
             eyes_ptn: self.eyes_ptn,
             mouth_ptn: self.mouth_ptn,
+            custom_anim: self.active_anim.clone(),
+            custom_anim_time: self.anim_time,
+            custom_anim_loop: self.anim_loop,
+            studio_pose: self.active_studio_pose.clone(),
+            studio_bones: if self.studio_bones.is_empty() {
+                None
+            } else {
+                Some(self.studio_bones.clone())
+            },
+        }
+    }
+
+    fn request_anim_entry(&mut self, bundle: &str, clip: &str, seek_norm: Option<f32>) {
+        if let (Some(anim), Some((ab, ac))) = (&self.active_anim, &self.active_anim_key) {
+            if ab == bundle && ac == clip {
+                if let Some(norm) = seek_norm {
+                    self.anim_time = if anim.duration > 1e-4 {
+                        norm.fract().abs() * anim.duration
+                    } else {
+                        0.0
+                    };
+                    self.anim_playing = false;
+                } else {
+                    self.anim_time = 0.0;
+                    self.anim_playing = true;
+                }
+                self.mesh_dirty = true;
+                return;
+            }
+        }
+        self.pending_anim_seek_norm = seek_norm.map(|n| ((bundle.to_string(), clip.to_string()), n));
+        self.anim_loading_status = format!("Loading {clip}...");
+        self.request_seq += 1;
+        self.backend.send_extract_animation(self.request_seq, bundle, clip);
+    }
+
+    fn apply_studio_pose_from_path(&mut self, path: &Path) {
+        match load_studio_pose(path) {
+            Ok(pose) => {
+                let norm = pose.normalized_time.fract().abs();
+                let base_match = self
+                    .anim_catalog
+                    .iter()
+                    .find(|e| {
+                        pose.group >= 0
+                            && e.group == pose.group
+                            && e.cat_id == pose.category
+                            && e.no == pose.no
+                    })
+                    .map(|e| (e.bundle.clone(), e.clip.clone()));
+                let p_str = path.to_string_lossy().into_owned();
+                let disp_pose_name = self
+                    .studio_pose_files
+                    .iter()
+                    .find(|pe| pe.path == p_str)
+                    .map(|pe| pe.name.as_str())
+                    .unwrap_or(&pose.name);
+                self.anim_loading_status = format!(
+                    "Pose: {} (FK={} IK={})",
+                    disp_pose_name, pose.fk_entries.len(), pose.ik_entries.len()
+                );
+                self.active_studio_pose = Some(Arc::new(pose));
+                self.active_pose_path = Some(p_str);
+                self.anim_playing = false;
+                if let Some((bundle, clip)) = base_match {
+                    self.request_anim_entry(&bundle, &clip, Some(norm));
+                } else {
+                    self.active_anim = None;
+                    self.active_anim_key = None;
+                    self.pending_anim_seek_norm = None;
+                }
+                self.mesh_dirty = true;
+            }
+            Err(e) => {
+                crate::logger::error("pose", format!("load_studio_pose failed ({}): {e}", path.display()));
+                self.anim_loading_status = format!("Pose err: {e}");
+            }
         }
     }
 
@@ -2496,11 +2700,307 @@ impl KoiRustsuApp {
                         .show_ui(ui, |ui| {
                             for (i, n) in pose_opts.iter().enumerate() {
                                 if ui.selectable_value(&mut self.pose_idx, i, *n).changed() {
+                                    self.active_anim = None;
+                                    self.active_anim_key = None;
+                                    self.active_studio_pose = None;
+                                    self.active_pose_path = None;
                                     self.mesh_dirty = true;
                                 }
                             }
                         });
                     ui.checkbox(&mut self.animate_pose, "Animate Pose");
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("Koikatsu Animations & Studio Poses")
+                            .size(11.5)
+                            .color(Color32::from_rgb(175, 195, 225)),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Refresh").clicked() && self.abdata_dir.exists() {
+                                self.anim_catalog_requested = true;
+                                self.request_seq += 1;
+                                self.backend.send_list_animations(self.request_seq);
+                                self.anim_loading_status = "Scanning abdata/UserData...".into();
+                            }
+                            if ui.small_button("Clear Clip/Pose").clicked() {
+                                self.active_anim = None;
+                                self.active_anim_key = None;
+                                self.active_studio_pose = None;
+                                self.active_pose_path = None;
+                                self.pending_anim_seek_norm = None;
+                                self.anim_loading_status.clear();
+                                self.mesh_dirty = true;
+                            }
+                        });
+
+                        if !self.anim_loading_status.is_empty() {
+                            ui.label(
+                                RichText::new(&self.anim_loading_status)
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(155, 175, 200)),
+                            );
+                        }
+
+                        ui.horizontal(|ui| {
+                            let clips_lbl = format!("Clips ({})", self.anim_catalog.len());
+                            let poses_lbl = format!(".dat Poses ({})", self.studio_pose_files.len());
+                            if ui.selectable_label(!self.anim_tab_poses, clips_lbl).clicked() {
+                                self.anim_tab_poses = false;
+                            }
+                            if ui.selectable_label(self.anim_tab_poses, poses_lbl).clicked() {
+                                self.anim_tab_poses = true;
+                            }
+                        });
+
+                        let list_frame = egui::Frame::NONE
+                            .fill(Color32::from_rgb(20, 24, 34))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(44, 52, 72)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(6, 4));
+
+                        if !self.anim_tab_poses {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Cat:").size(11.0));
+                                let cur_cat = self
+                                    .anim_categories
+                                    .get(self.anim_cat_idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| "All".to_string());
+                                egui::ComboBox::from_id_salt("kk_anim_cat")
+                                    .width(172.0)
+                                    .height(260.0)
+                                    .truncate()
+                                    .selected_text(cur_cat)
+                                    .show_ui(ui, |ui| {
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                        for (i, c) in self.anim_categories.iter().enumerate() {
+                                            ui.selectable_value(&mut self.anim_cat_idx, i, c);
+                                        }
+                                    });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Filter:").size(11.0));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.anim_search)
+                                        .desired_width(142.0)
+                                        .hint_text("Search clip..."),
+                                );
+                                if !self.anim_search.is_empty() && ui.small_button("×").clicked() {
+                                    self.anim_search.clear();
+                                }
+                            });
+
+                            let sel_cat = self
+                                .anim_categories
+                                .get(self.anim_cat_idx)
+                                .map(String::as_str)
+                                .unwrap_or("All");
+                            let q_anim = self.anim_search.trim().to_ascii_lowercase();
+                            let filtered_anims: Vec<usize> = self
+                                .anim_catalog
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, entry)| {
+                                    if sel_cat != "All" && entry.category != sel_cat {
+                                        return false;
+                                    }
+                                    if !q_anim.is_empty()
+                                        && !entry.name.to_ascii_lowercase().contains(&q_anim)
+                                        && !entry.name_raw.to_ascii_lowercase().contains(&q_anim)
+                                        && !entry.category.to_ascii_lowercase().contains(&q_anim)
+                                        && !entry.clip.to_ascii_lowercase().contains(&q_anim)
+                                    {
+                                        return false;
+                                    }
+                                    true
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+
+                            let mut picked_clip: Option<(String, String)> = None;
+                            list_frame.show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                if filtered_anims.is_empty() {
+                                    ui.label(
+                                        RichText::new(if self.anim_catalog.is_empty() {
+                                            "No clips loaded"
+                                        } else {
+                                            "No matches"
+                                        })
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(130, 140, 160)),
+                                    );
+                                } else {
+                                    let row_h = 20.0;
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("kk_anim_list_scroll")
+                                        .max_height(175.0)
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, row_h, filtered_anims.len(), |ui, range| {
+                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                            for &idx in &filtered_anims[range] {
+                                                let entry = &self.anim_catalog[idx];
+                                                let is_sel = self
+                                                    .active_anim_key
+                                                    .as_ref()
+                                                    .map(|(b, c)| b == &entry.bundle && c == &entry.clip)
+                                                    .unwrap_or(false);
+                                                let label = if sel_cat == "All" {
+                                                    format!("{} · {}", entry.name, entry.category)
+                                                } else {
+                                                    entry.name.clone()
+                                                };
+                                                let resp = ui.add_sized(
+                                                    [ui.available_width(), row_h - 2.0],
+                                                    egui::SelectableLabel::new(
+                                                        is_sel,
+                                                        RichText::new(label).size(11.0),
+                                                    ),
+                                                );
+                                                if resp.clicked() {
+                                                    picked_clip = Some((entry.bundle.clone(), entry.clip.clone()));
+                                                }
+                                                resp.on_hover_text(format!(
+                                                    "{}\n[{}]\n{}: {}",
+                                                    entry.name, entry.category, entry.bundle, entry.clip
+                                                ));
+                                            }
+                                        });
+                                }
+                            });
+                            if let Some((b, c)) = picked_clip {
+                                self.active_studio_pose = None;
+                                self.active_pose_path = None;
+                                self.request_anim_entry(&b, &c, None);
+                            }
+
+                            if let Some(anim) = self.active_anim.clone() {
+                                let dur = anim.duration.max(0.01);
+                                ui.horizontal(|ui| {
+                                    let play_lbl = if self.anim_playing { "Pause" } else { "Play" };
+                                    if ui.small_button(play_lbl).clicked() {
+                                        self.anim_playing = !self.anim_playing;
+                                        self.mesh_dirty = true;
+                                    }
+                                    ui.checkbox(&mut self.anim_loop, "Loop");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.anim_speed)
+                                            .range(0.1..=2.5)
+                                            .speed(0.05)
+                                            .suffix("x"),
+                                    );
+                                });
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.anim_time, 0.0..=dur)
+                                            .text(format!("/ {dur:.2}s"))
+                                            .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    self.mesh_dirty = true;
+                                }
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Load .dat Pose...").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("Koikatsu Studio Pose", &["dat"])
+                                        .pick_file()
+                                    {
+                                        self.apply_studio_pose_from_path(&p);
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Filter:").size(11.0));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pose_search)
+                                        .desired_width(142.0)
+                                        .hint_text("Filter .dat pose..."),
+                                );
+                                if !self.pose_search.is_empty() && ui.small_button("×").clicked() {
+                                    self.pose_search.clear();
+                                }
+                            });
+                            let q_pose = self.pose_search.trim().to_ascii_lowercase();
+                            let filtered_poses: Vec<usize> = self
+                                .studio_pose_files
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, pe)| {
+                                    if !q_pose.is_empty()
+                                        && !pe.name.to_ascii_lowercase().contains(&q_pose)
+                                        && !pe.name_raw.to_ascii_lowercase().contains(&q_pose)
+                                        && !pe.folder.to_ascii_lowercase().contains(&q_pose)
+                                    {
+                                        return false;
+                                    }
+                                    true
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+
+                            let mut picked_pose: Option<PathBuf> = None;
+                            list_frame.show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                if filtered_poses.is_empty() {
+                                    ui.label(
+                                        RichText::new(if self.studio_pose_files.is_empty() {
+                                            "No .dat poses found"
+                                        } else {
+                                            "No matches"
+                                        })
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(130, 140, 160)),
+                                    );
+                                } else {
+                                    let row_h = 20.0;
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("kk_pose_list_scroll")
+                                        .max_height(175.0)
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, row_h, filtered_poses.len(), |ui, range| {
+                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                            for &idx in &filtered_poses[range] {
+                                                let pe = &self.studio_pose_files[idx];
+                                                let is_sel = self
+                                                    .active_pose_path
+                                                    .as_ref()
+                                                    .map(|p| p == &pe.path)
+                                                    .unwrap_or(false);
+                                                let lbl = if pe.folder.is_empty() {
+                                                    pe.name.clone()
+                                                } else {
+                                                    format!("{} · {}", pe.name, pe.folder)
+                                                };
+                                                let resp = ui.add_sized(
+                                                    [ui.available_width(), row_h - 2.0],
+                                                    egui::SelectableLabel::new(
+                                                        is_sel,
+                                                        RichText::new(lbl).size(11.0),
+                                                    ),
+                                                );
+                                                if resp.clicked() {
+                                                    picked_pose = Some(PathBuf::from(&pe.path));
+                                                }
+                                                resp.on_hover_text(if pe.folder.is_empty() {
+                                                    pe.name.clone()
+                                                } else {
+                                                    format!("{}/{}", pe.folder, pe.name)
+                                                });
+                                            }
+                                        });
+                                }
+                            });
+                            if let Some(p) = picked_pose {
+                                self.apply_studio_pose_from_path(&p);
+                            }
+                        }
+                    });
 
                     ui.separator();
 
@@ -3105,6 +3605,31 @@ impl eframe::App for KoiRustsuApp {
         self.poll_card_scan(ctx);
 
         let t = self.start_time.elapsed().as_secs_f32();
+        let anim_dt = if self.last_anim_step_t > 0.0 {
+            (t - self.last_anim_step_t).clamp(0.0, 0.05)
+        } else {
+            0.0
+        };
+        self.last_anim_step_t = t;
+        if let Some(anim) = &self.active_anim {
+            if self.anim_playing {
+                self.anim_time += anim_dt * self.anim_speed;
+                if anim.duration > 1e-4 {
+                    if self.anim_loop {
+                        self.anim_time = self.anim_time.rem_euclid(anim.duration);
+                    } else if self.anim_time >= anim.duration {
+                        self.anim_time = anim.duration;
+                        self.anim_playing = false;
+                    }
+                }
+                self.mesh_dirty = true;
+                ctx.request_repaint();
+            }
+        }
+        if !self.anim_catalog_requested && self.abdata_dir.exists() {
+            self.anim_catalog_requested = true;
+            self.backend.send_list_animations(self.request_seq);
+        }
         if self.animate_pose || self.auto_blink || (self.rig.is_some() && !self.db_solver.is_settled()) {
             self.mesh_dirty = true;
             ctx.request_repaint();

@@ -5,6 +5,7 @@ mod backend;
 mod card;
 mod db;
 mod logger;
+mod pose;
 mod procedural;
 mod renderer;
 mod rig;

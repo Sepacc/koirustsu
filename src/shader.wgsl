@@ -70,6 +70,7 @@ struct VertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) uv2: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 struct VertexOut {
@@ -78,6 +79,7 @@ struct VertexOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) uv2: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 @vertex
@@ -87,6 +89,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
     out.world_normal = normalize(in.normal);
     out.uv = in.uv;
     out.uv2 = in.uv2;
+    out.uv1 = in.uv1;
     out.clip_pos = scene.view_proj * vec4<f32>(in.position, 1.0);
     return out;
 }
@@ -102,6 +105,7 @@ fn vs_outline(in: VertexIn) -> VertexOut {
     out.world_normal = n;
     out.uv = in.uv;
     out.uv2 = in.uv2;
+    out.uv1 = in.uv1;
     out.clip_pos = scene.view_proj * vec4<f32>(extruded, 1.0);
     return out;
 }
@@ -122,7 +126,7 @@ fn apply_lut(lit: vec3<f32>) -> vec3<f32> {
     let srgb = clamp(lin_to_srgb(lit), vec3<f32>(0.0), vec3<f32>(1.0));
     let lut_uv = srgb * (31.0 / 32.0) + vec3<f32>(0.5 / 32.0);
     let lut_lin = srgb_to_lin(textureSampleLevel(t_lut, s_lut, lut_uv, 0.0).rgb);
-    return mix(lit, lut_lin, 0.35);
+    return mix(lit, lut_lin, 0.65);
 }
 
 fn overlay_c(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
@@ -256,11 +260,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
         var ksox_under = vec4<f32>(0.0);
         if (mat.surf_params2.x > 0.5) {
-            ksox_under = textureSample(t_another_ramp, s_tex, in.uv);
+            ksox_under = textureSample(t_another_ramp, s_tex, iris_uv);
         }
         var ksox_over = vec4<f32>(0.0);
         if (mat.surf_params2.y > 0.5) {
-            ksox_over = textureSample(t_line_mask, s_tex, in.uv);
+            ksox_over = textureSample(t_line_mask, s_tex, iris_uv);
         }
         let max_a = max(iris_tex.a * in_iris, max(ksox_under.a, ksox_over.a));
         if (max_a < 0.06) {
@@ -284,9 +288,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let blend = clamp(mat.extra2.x, 0.0, 1.0) * smoothstep(0.02, 0.14, tex_luma);
         var col = srgb_to_lin(mix(mul_col, vl, blend));
         var a = iris_tex.a * in_iris;
-        if (mat.surf_params2.x > 0.5) {
-            col = mix(ksox_under.rgb, col, a);
-            a = max(a, ksox_under.a);
+        if (mat.surf_params2.x > 0.5 && ksox_under.a > 0.005) {
+            let out_a = a + ksox_under.a * (1.0 - a);
+            col = (col * a + ksox_under.rgb * ksox_under.a * (1.0 - a)) / max(out_a, 1e-4);
+            a = out_a;
         }
         if (mat.surf_params2.y > 0.5) {
             col = mix(col, ksox_over.rgb, ksox_over.a);
@@ -375,7 +380,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let uv_main = select(in.uv, clamp(in.uv, vec2<f32>(0.002), vec2<f32>(0.998)), kind == 7);
         tex_color = textureSample(t_main, s_tex, uv_main);
     }
-    let alpha_cut = select(0.05, 0.02, kind == 7);
+    let alpha_cut = select(select(0.05, 0.02, kind == 7), 0.5, kind == 2);
     if (tex_color.a < alpha_cut) {
         discard;
     }
@@ -421,10 +426,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 let cheek = textureSample(t_mask, s_tex, clamp(c_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
                 albedo = mix(albedo, cheek.rgb * mat.color2.rgb, cheek.a * mat.color2.a * c_in);
             }
-            // Face lip (_overtex1 on UV0)
+            // Face lip (_overtex1 on UV1)
             if (mat.extra.z > 0.5) {
-                let lip = textureSample(t_overlay, s_tex, in.uv);
-                albedo = mix(albedo, lip.rgb * mat.color4.rgb, lip.a * mat.color4.a);
+                let lip_in = step(0.002, in.uv1.x) * step(in.uv1.x, 0.998) * step(0.002, in.uv1.y) * step(in.uv1.y, 0.998);
+                let lip = textureSample(t_overlay, s_tex, clamp(in.uv1, vec2<f32>(0.0), vec2<f32>(1.0)));
+                albedo = mix(albedo, lip.rgb * mat.color4.rgb, lip.a * mat.color4.a * lip_in);
             }
             // Face eyeshadow (_overtex3 on UV3 = in.uv2)
             if (mat.extra.y > 0.5) {
