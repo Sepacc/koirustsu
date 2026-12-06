@@ -2,11 +2,26 @@
 //! Embedded SQLite card catalog database (`cache/cards.db`) for fast mtime-cached indexing,
 //! thumbnails, custom tags, alias labels, and folder/trait metadata + filter query engine.
 
-use crate::card::peek_card_meta;
+use crate::card::{peek_card_meta, peek_coordinate_meta};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogKind {
+    Cards,
+    Coordinates,
+}
+
+impl CatalogKind {
+    fn table_name(self) -> &'static str {
+        match self {
+            CatalogKind::Cards => "cards",
+            CatalogKind::Coordinates => "coordinates",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterState {
@@ -358,6 +373,21 @@ impl CardDatabase {
                 scan_gen INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_cards_root_dir ON cards(folder_root, rel_dir);
+            CREATE TABLE IF NOT EXISTS coordinates (
+                path TEXT PRIMARY KEY,
+                orig_path TEXT NOT NULL DEFAULT '',
+                folder_root TEXT NOT NULL,
+                rel_dir TEXT NOT NULL,
+                name TEXT NOT NULL,
+                nickname TEXT NOT NULL DEFAULT '',
+                sex INTEGER NOT NULL DEFAULT 1,
+                traits TEXT NOT NULL DEFAULT '',
+                mtime_ns INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                thumb_png BLOB NOT NULL,
+                scan_gen INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_coords_root_dir ON coordinates(folder_root, rel_dir);
             CREATE TABLE IF NOT EXISTS card_aliases (
                 path TEXT PRIMARY KEY,
                 alias TEXT NOT NULL DEFAULT ''
@@ -404,8 +434,17 @@ impl CardDatabase {
 
     /// Incrementally index `root_dir` into SQLite (`mtime`+`size` cached) and return entries sorted cleanly.
     pub fn sync_and_load_folder(&self, root_dir: &Path, max_cards: usize) -> rusqlite::Result<Vec<CardEntry>> {
+        self.sync_and_load_kind(CatalogKind::Cards, root_dir, max_cards)
+    }
+
+    pub fn sync_and_load_coordinates(&self, root_dir: &Path, max_cards: usize) -> rusqlite::Result<Vec<CardEntry>> {
+        self.sync_and_load_kind(CatalogKind::Coordinates, root_dir, max_cards)
+    }
+
+    pub fn sync_and_load_kind(&self, kind: CatalogKind, root_dir: &Path, max_cards: usize) -> rusqlite::Result<Vec<CardEntry>> {
         let mut conn = self.connect()?;
         let root_key = Self::normalize_path_key(root_dir);
+        let table = kind.table_name();
 
         let mut pngs = Vec::new();
         let mut stack = vec![root_dir.to_path_buf()];
@@ -436,9 +475,8 @@ impl CardDatabase {
 
         let mut existing: HashMap<String, (i64, i64)> = HashMap::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT path, mtime_ns, size_bytes FROM cards WHERE folder_root = ?1",
-            )?;
+            let sql = format!("SELECT path, mtime_ns, size_bytes FROM {table} WHERE folder_root = ?1");
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![&root_key], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
             })?;
@@ -449,11 +487,12 @@ impl CardDatabase {
 
         {
             let tx = conn.transaction()?;
-            let mut stmt_touch = tx.prepare_cached(
-                "UPDATE cards SET scan_gen = ?2, rel_dir = ?3, orig_path = ?4 WHERE path = ?1",
-            )?;
-            let mut stmt_upsert = tx.prepare_cached(
-                "INSERT INTO cards (path, orig_path, folder_root, rel_dir, name, nickname, sex, traits, mtime_ns, size_bytes, thumb_png, scan_gen)
+            let touch_sql = format!(
+                "UPDATE {table} SET scan_gen = ?2, rel_dir = ?3, orig_path = ?4 WHERE path = ?1"
+            );
+            let mut stmt_touch = tx.prepare_cached(&touch_sql)?;
+            let upsert_sql = format!(
+                "INSERT INTO {table} (path, orig_path, folder_root, rel_dir, name, nickname, sex, traits, mtime_ns, size_bytes, thumb_png, scan_gen)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(path) DO UPDATE SET
                    orig_path = excluded.orig_path,
@@ -466,8 +505,9 @@ impl CardDatabase {
                    mtime_ns = excluded.mtime_ns,
                    size_bytes = excluded.size_bytes,
                    thumb_png = excluded.thumb_png,
-                   scan_gen = excluded.scan_gen",
-            )?;
+                   scan_gen = excluded.scan_gen"
+            );
+            let mut stmt_upsert = tx.prepare_cached(&upsert_sql)?;
 
             for p in pngs.into_iter().take(max_cards) {
                 let pkey = Self::normalize_path_key(&p);
@@ -478,43 +518,59 @@ impl CardDatabase {
                 let rel_dir = Self::rel_dir_parts(root_dir, &p);
                 if existing.get(&pkey).copied() == Some((mtime_ns, size_bytes)) {
                     stmt_touch.execute(params![&pkey, scan_gen, &rel_dir, &orig_path])?;
-                } else if let Some(summary) = peek_card_meta(&p) {
-                    let traits_joined = summary.traits.join("\n");
-                    stmt_upsert.execute(params![
-                        &pkey,
-                        &orig_path,
-                        &root_key,
-                        &rel_dir,
-                        &summary.name,
-                        &summary.nickname,
-                        summary.sex,
-                        &traits_joined,
-                        mtime_ns,
-                        size_bytes,
-                        &summary.thumb_png,
-                        scan_gen
-                    ])?;
+                } else {
+                    let meta_opt = match kind {
+                        CatalogKind::Cards => peek_card_meta(&p).map(|s| {
+                            (s.name, s.nickname, s.sex, s.traits.join("\n"), s.thumb_png)
+                        }),
+                        CatalogKind::Coordinates => peek_coordinate_meta(&p).map(|s| {
+                            (s.name, String::new(), 1, String::new(), s.thumb_png)
+                        }),
+                    };
+                    if let Some((name, nickname, sex, traits_joined, thumb_png)) = meta_opt {
+                        stmt_upsert.execute(params![
+                            &pkey,
+                            &orig_path,
+                            &root_key,
+                            &rel_dir,
+                            &name,
+                            &nickname,
+                            sex,
+                            &traits_joined,
+                            mtime_ns,
+                            size_bytes,
+                            &thumb_png,
+                            scan_gen
+                        ])?;
+                    }
                 }
             }
             drop(stmt_touch);
             drop(stmt_upsert);
-            tx.execute(
-                "DELETE FROM cards WHERE folder_root = ?1 AND scan_gen != ?2",
-                params![&root_key, scan_gen],
-            )?;
+            let del_sql = format!("DELETE FROM {table} WHERE folder_root = ?1 AND scan_gen != ?2");
+            tx.execute(&del_sql, params![&root_key, scan_gen])?;
             tx.commit()?;
         }
 
-        self.load_folder(&conn, root_dir)
+        self.load_folder(&conn, kind, root_dir)
     }
 
     pub fn load_folder_cached(&self, root_dir: &Path) -> rusqlite::Result<Vec<CardEntry>> {
-        let conn = self.connect()?;
-        self.load_folder(&conn, root_dir)
+        self.load_kind_cached(CatalogKind::Cards, root_dir)
     }
 
-    fn load_folder(&self, conn: &Connection, root_dir: &Path) -> rusqlite::Result<Vec<CardEntry>> {
+    pub fn load_coordinates_cached(&self, root_dir: &Path) -> rusqlite::Result<Vec<CardEntry>> {
+        self.load_kind_cached(CatalogKind::Coordinates, root_dir)
+    }
+
+    pub fn load_kind_cached(&self, kind: CatalogKind, root_dir: &Path) -> rusqlite::Result<Vec<CardEntry>> {
+        let conn = self.connect()?;
+        self.load_folder(&conn, kind, root_dir)
+    }
+
+    fn load_folder(&self, conn: &Connection, kind: CatalogKind, root_dir: &Path) -> rusqlite::Result<Vec<CardEntry>> {
         let root_key = Self::normalize_path_key(root_dir);
+        let table = kind.table_name();
 
         let mut aliases: HashMap<String, String> = HashMap::new();
         {
@@ -535,12 +591,13 @@ impl CardDatabase {
         }
 
         let mut out = Vec::new();
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT path, orig_path, rel_dir, name, nickname, traits, thumb_png
-             FROM cards
+             FROM {table}
              WHERE folder_root = ?1
-             ORDER BY rel_dir ASC, name COLLATE NOCASE ASC",
-        )?;
+             ORDER BY rel_dir ASC, name COLLATE NOCASE ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![&root_key], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -741,5 +798,23 @@ mod tests {
         let f3 = CardFilterSpec::from_query_and_pills("planet", &HashMap::new(), &HashMap::new());
         assert!(f3.matches_card(&c1));
         assert!(!f3.matches_card(&c2));
+    }
+
+    #[test]
+    fn coordinate_db_syncs_folder_if_present() {
+        let coord_dir = Path::new(r"E:\koikatsu\UserData\coordinate");
+        if !coord_dir.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("koirustsu_test_coord_db");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = CardDatabase::open(tmp.join("cards.db")).unwrap();
+        let entries = db.sync_and_load_coordinates(coord_dir, 500).unwrap();
+        assert!(!entries.is_empty(), "Expected coordinate entries from E:\\koikatsu\\UserData\\coordinate");
+        assert!(entries.iter().any(|e| !e.rel_dir.is_empty()), "Expected nested Female subfolder coordinates");
+        let cached = db.load_coordinates_cached(coord_dir).unwrap();
+        assert_eq!(cached.len(), entries.len());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

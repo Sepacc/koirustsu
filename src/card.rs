@@ -210,6 +210,15 @@ pub struct KoikatsuCard {
     pub abm_bone_data: HashMap<String, Vec<AbmBoneModifier>>,
 }
 
+fn write_cached_bytes_if_changed(p: &Path, bytes: &[u8], tag: &str) {
+    let up_to_date = std::fs::read(p).ok().as_deref() == Some(bytes);
+    if !up_to_date {
+        if let Err(e) = std::fs::write(p, bytes) {
+            crate::logger::warn("card_tex", format!("failed writing {tag}: {e}"));
+        }
+    }
+}
+
 impl KoikatsuCard {
     /// Save embedded MaterialEditor TextureDictionary PNGs & KCOX/KSOX overlays into `cache_dir/card_tex/`.
     pub fn ensure_me_textures_cached(&mut self, cache_dir: &Path) -> HashMap<i32, String> {
@@ -230,11 +239,7 @@ impl KoikatsuCard {
         }
         for (&tid, bytes) in &self.me_textures {
             let p = dir.join(format!("{h:016x}_me_{tid}.png"));
-            if !p.exists() {
-                if let Err(e) = std::fs::write(&p, bytes) {
-                    crate::logger::warn("card_tex", format!("failed writing me_tex {tid}: {e}"));
-                }
-            }
+            write_cached_bytes_if_changed(&p, bytes, &format!("me_tex {tid}"));
             out.insert(tid, p.to_string_lossy().into_owned());
         }
         self.kcox_cached_paths.clear();
@@ -244,11 +249,7 @@ impl KoikatsuCard {
                 .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
                 .collect();
             let p = dir.join(format!("{h:016x}_kcox_{cidx}_{safe_slot}.png"));
-            if !p.exists() {
-                if let Err(e) = std::fs::write(&p, bytes) {
-                    crate::logger::warn("card_tex", format!("failed writing kcox {cidx}/{slot}: {e}"));
-                }
-            }
+            write_cached_bytes_if_changed(&p, bytes, &format!("kcox {cidx}/{slot}"));
             self.kcox_cached_paths.insert(
                 (*cidx, slot.clone()),
                 (p.to_string_lossy().into_owned(), *is_override),
@@ -261,11 +262,7 @@ impl KoikatsuCard {
                 .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
                 .collect();
             let p = dir.join(format!("{h:016x}_ksox_{safe_k}.png"));
-            if !p.exists() {
-                if let Err(e) = std::fs::write(&p, bytes) {
-                    crate::logger::warn("card_tex", format!("failed writing ksox {k}: {e}"));
-                }
-            }
+            write_cached_bytes_if_changed(&p, bytes, &format!("ksox {k}"));
             self.ksox_cached_paths
                 .insert(k.clone(), p.to_string_lossy().into_owned());
         }
@@ -276,11 +273,7 @@ impl KoikatsuCard {
                 .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
                 .collect();
             let p = dir.join(format!("{h:016x}_ksox_c{cidx}_{safe_k}.png"));
-            if !p.exists() {
-                if let Err(e) = std::fs::write(&p, bytes) {
-                    crate::logger::warn("card_tex", format!("failed writing ksox c{cidx}/{k}: {e}"));
-                }
-            }
+            write_cached_bytes_if_changed(&p, bytes, &format!("ksox c{cidx}/{k}"));
             self.ksox_coord_cached_paths
                 .insert((*cidx, k.clone()), p.to_string_lossy().into_owned());
         }
@@ -1030,6 +1023,123 @@ fn parse_custom(chunk: &[u8]) -> Result<CustomData, String> {
     })
 }
 
+fn parse_coordinate_blob(bytes: &[u8]) -> Result<CoordinateData, String> {
+    let mut pos = 0usize;
+    if pos + 4 > bytes.len() {
+        return Err("Coordinate payload too short".into());
+    }
+    let clen = read_i32(bytes, &mut pos)? as usize;
+    if pos + clen > bytes.len() {
+        return Err("Coordinate clothes block extends past EOF".into());
+    }
+    let cval = unpack_msgpack(&bytes[pos..pos + clen])?;
+    pos += clen;
+
+    let mut coord = CoordinateData::default();
+    let cm = val_map(&cval);
+    if let Some(Value::Array(parts_arr)) = cm.get("parts") {
+        for pv in parts_arr {
+            let pm = val_map(pv);
+            let mut color_info = Vec::new();
+            if let Some(Value::Array(ci_arr)) = pm.get("colorInfo") {
+                for civ in ci_arr {
+                    let cim = val_map(civ);
+                    let tiling = match cim.get("tiling") {
+                        Some(Value::Array(arr)) if arr.len() >= 2 => [
+                            arr[0].as_f64().unwrap_or(0.5) as f32,
+                            arr[1].as_f64().unwrap_or(0.5) as f32,
+                        ],
+                        _ => [0.5, 0.5],
+                    };
+                    color_info.push(ClothColorInfo {
+                        base_color: val_color(cim.get("baseColor"), [0.9, 0.9, 0.92, 1.0]),
+                        pattern: val_i32(cim.get("pattern"), 0),
+                        pattern_color: val_color(cim.get("patternColor"), [0.2, 0.2, 0.25, 1.0]),
+                        tiling,
+                    });
+                }
+            }
+            let mut hide_opt = [false; 2];
+            if let Some(Value::Array(ho)) = pm.get("hideOpt") {
+                for (i, b) in ho.iter().take(2).enumerate() {
+                    hide_opt[i] = b.as_bool().unwrap_or(false);
+                }
+            }
+            coord.parts.push(ClothPart {
+                id: val_i32(pm.get("id"), 0),
+                color_info,
+                embleme_id: val_i32(pm.get("emblemeId"), 0),
+                embleme_id_2: val_i32(pm.get("emblemeId2"), 0),
+                hide_opt,
+            });
+        }
+    }
+    if let Some(Value::Array(sp_arr)) = cm.get("subPartsId") {
+        coord.sub_parts_id = sp_arr.iter().map(|v| v.as_i64().unwrap_or(0) as i32).collect();
+    }
+    if let Some(Value::Array(hb)) = cm.get("hideBraOpt") {
+        for (i, b) in hb.iter().take(2).enumerate() {
+            coord.hide_bra_opt[i] = b.as_bool().unwrap_or(false);
+        }
+    }
+    if let Some(Value::Array(hs)) = cm.get("hideShortsOpt") {
+        for (i, b) in hs.iter().take(2).enumerate() {
+            coord.hide_shorts_opt[i] = b.as_bool().unwrap_or(false);
+        }
+    }
+
+    if pos + 4 <= bytes.len() {
+        let alen = read_i32(bytes, &mut pos)? as usize;
+        if pos + alen <= bytes.len() {
+            if let Ok(aval) = unpack_msgpack(&bytes[pos..pos + alen]) {
+                let am = val_map(&aval);
+                if let Some(Value::Array(aparts)) = am.get("parts") {
+                    for ap in aparts {
+                        let apm = val_map(ap);
+                        let mut add_move = [[0.0; 3], [0.0; 3], [1.0; 3]];
+                        let mut add_move2 = [[0.0; 3], [0.0; 3], [1.0; 3]];
+                        if let Some(Value::Array(am_arr)) = apm.get("addMove") {
+                            // Koikatsu saves addMove as [2, 3, [[p0],[r0],[s0],[p1],[r1],[s1]]]
+                            let rows: &[Value] = if am_arr.len() == 3 {
+                                if let Value::Array(inner) = &am_arr[2] {
+                                    inner.as_slice()
+                                } else {
+                                    am_arr.as_slice()
+                                }
+                            } else {
+                                am_arr.as_slice()
+                            };
+                            for (i, v) in rows.iter().take(3).enumerate() {
+                                add_move[i] = val_vec3(Some(&v), add_move[i]);
+                            }
+                            for (i, v) in rows.iter().skip(3).take(3).enumerate() {
+                                add_move2[i] = val_vec3(Some(&v), add_move2[i]);
+                            }
+                        }
+                        let mut color = [[1.0; 4]; 4];
+                        if let Some(Value::Array(c_arr)) = apm.get("color") {
+                            for (i, v) in c_arr.iter().take(4).enumerate() {
+                                color[i] = val_color(Some(&v), [1.0; 4]);
+                            }
+                        }
+                        coord.accessories.push(AccessoryPart {
+                            acc_type: val_i32(apm.get("type"), 120),
+                            id: val_i32(apm.get("id"), 0),
+                            parent_key: val_str(apm.get("parentKey")),
+                            add_move,
+                            add_move2,
+                            color,
+                            hide_category: val_i32(apm.get("hideCategory"), 0),
+                            no_shake: val_bool(apm.get("noShake"), false),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(coord)
+}
+
 fn parse_coordinates(chunk: &[u8]) -> Result<Vec<CoordinateData>, String> {
     let val = unpack_msgpack(chunk)?;
     let mut out = Vec::new();
@@ -1039,120 +1149,9 @@ fn parse_coordinates(chunk: &[u8]) -> Result<Vec<CoordinateData>, String> {
                 Value::Binary(b) => b,
                 _ => continue,
             };
-            let mut pos = 0usize;
-            if pos + 4 > bytes.len() {
-                continue;
+            if let Ok(coord) = parse_coordinate_blob(&bytes) {
+                out.push(coord);
             }
-            let clen = read_i32(&bytes, &mut pos)? as usize;
-            if pos + clen > bytes.len() {
-                continue;
-            }
-            let cval = unpack_msgpack(&bytes[pos..pos + clen])?;
-            pos += clen;
-
-            let mut coord = CoordinateData::default();
-            let cm = val_map(&cval);
-            if let Some(Value::Array(parts_arr)) = cm.get("parts") {
-                for pv in parts_arr {
-                    let pm = val_map(pv);
-                    let mut color_info = Vec::new();
-                    if let Some(Value::Array(ci_arr)) = pm.get("colorInfo") {
-                        for civ in ci_arr {
-                            let cim = val_map(civ);
-                            let tiling = match cim.get("tiling") {
-                                Some(Value::Array(arr)) if arr.len() >= 2 => [
-                                    arr[0].as_f64().unwrap_or(0.5) as f32,
-                                    arr[1].as_f64().unwrap_or(0.5) as f32,
-                                ],
-                                _ => [0.5, 0.5],
-                            };
-                            color_info.push(ClothColorInfo {
-                                base_color: val_color(cim.get("baseColor"), [0.9, 0.9, 0.92, 1.0]),
-                                pattern: val_i32(cim.get("pattern"), 0),
-                                pattern_color: val_color(cim.get("patternColor"), [0.2, 0.2, 0.25, 1.0]),
-                                tiling,
-                            });
-                        }
-                    }
-                    let mut hide_opt = [false; 2];
-                    if let Some(Value::Array(ho)) = pm.get("hideOpt") {
-                        for (i, b) in ho.iter().take(2).enumerate() {
-                            hide_opt[i] = b.as_bool().unwrap_or(false);
-                        }
-                    }
-                    coord.parts.push(ClothPart {
-                        id: val_i32(pm.get("id"), 0),
-                        color_info,
-                        embleme_id: val_i32(pm.get("emblemeId"), 0),
-                        embleme_id_2: val_i32(pm.get("emblemeId2"), 0),
-                        hide_opt,
-                    });
-                }
-            }
-            if let Some(Value::Array(sp_arr)) = cm.get("subPartsId") {
-                coord.sub_parts_id = sp_arr.iter().map(|v| v.as_i64().unwrap_or(0) as i32).collect();
-            }
-            if let Some(Value::Array(hb)) = cm.get("hideBraOpt") {
-                for (i, b) in hb.iter().take(2).enumerate() {
-                    coord.hide_bra_opt[i] = b.as_bool().unwrap_or(false);
-                }
-            }
-            if let Some(Value::Array(hs)) = cm.get("hideShortsOpt") {
-                for (i, b) in hs.iter().take(2).enumerate() {
-                    coord.hide_shorts_opt[i] = b.as_bool().unwrap_or(false);
-                }
-            }
-
-            if pos + 4 <= bytes.len() {
-                let alen = read_i32(&bytes, &mut pos)? as usize;
-                if pos + alen <= bytes.len() {
-                    if let Ok(aval) = unpack_msgpack(&bytes[pos..pos + alen]) {
-                        let am = val_map(&aval);
-                        if let Some(Value::Array(aparts)) = am.get("parts") {
-                            for ap in aparts {
-                                let apm = val_map(ap);
-                                let mut add_move = [[0.0; 3], [0.0; 3], [1.0; 3]];
-                                let mut add_move2 = [[0.0; 3], [0.0; 3], [1.0; 3]];
-                                if let Some(Value::Array(am_arr)) = apm.get("addMove") {
-                                    // Koikatsu saves addMove as [2, 3, [[p0],[r0],[s0],[p1],[r1],[s1]]]
-                                    let rows: &[Value] = if am_arr.len() == 3 {
-                                        if let Value::Array(inner) = &am_arr[2] {
-                                            inner.as_slice()
-                                        } else {
-                                            am_arr.as_slice()
-                                        }
-                                    } else {
-                                        am_arr.as_slice()
-                                    };
-                                    for (i, v) in rows.iter().take(3).enumerate() {
-                                        add_move[i] = val_vec3(Some(&v), add_move[i]);
-                                    }
-                                    for (i, v) in rows.iter().skip(3).take(3).enumerate() {
-                                        add_move2[i] = val_vec3(Some(&v), add_move2[i]);
-                                    }
-                                }
-                                let mut color = [[1.0; 4]; 4];
-                                if let Some(Value::Array(c_arr)) = apm.get("color") {
-                                    for (i, v) in c_arr.iter().take(4).enumerate() {
-                                        color[i] = val_color(Some(&v), [1.0; 4]);
-                                    }
-                                }
-                                coord.accessories.push(AccessoryPart {
-                                    acc_type: val_i32(apm.get("type"), 120),
-                                    id: val_i32(apm.get("id"), 0),
-                                    parent_key: val_str(apm.get("parentKey")),
-                                    add_move,
-                                    add_move2,
-                                    color,
-                                    hide_category: val_i32(apm.get("hideCategory"), 0),
-                                    no_shake: val_bool(apm.get("noShake"), false),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            out.push(coord);
         }
     }
     Ok(out)
@@ -1373,6 +1372,47 @@ fn xml_f32(tag: &str, name: &str, def: f32) -> f32 {
     xml_attr(tag, name).and_then(|s| s.parse::<f32>().ok()).unwrap_or(def)
 }
 
+fn parse_accessory_xml_tags(body: &str, out: &mut Vec<AccessoryPart>) {
+    let mut acc_scan = body;
+    while let Some(a_start) = acc_scan.find("<accessory") {
+        let sub = &acc_scan[a_start..];
+        let Some(a_end) = sub.find('>') else { break };
+        let tag = &sub[..=a_end];
+        let acc_type = xml_attr(tag, "type").and_then(|s| s.parse::<i32>().ok()).unwrap_or(120);
+        let id = xml_attr(tag, "id").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+        let parent_key = xml_attr(tag, "parentKey").unwrap_or("").to_string();
+        let hide_category = xml_attr(tag, "hideCategory").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+        let no_shake = xml_attr(tag, "noShake").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
+        let add_move = [
+            [xml_f32(tag, "addMove00x", 0.0), xml_f32(tag, "addMove00y", 0.0), xml_f32(tag, "addMove00z", 0.0)],
+            [xml_f32(tag, "addMove01x", 0.0), xml_f32(tag, "addMove01y", 0.0), xml_f32(tag, "addMove01z", 0.0)],
+            [xml_f32(tag, "addMove02x", 1.0), xml_f32(tag, "addMove02y", 1.0), xml_f32(tag, "addMove02z", 1.0)],
+        ];
+        let add_move2 = [
+            [xml_f32(tag, "addMove10x", 0.0), xml_f32(tag, "addMove10y", 0.0), xml_f32(tag, "addMove10z", 0.0)],
+            [xml_f32(tag, "addMove11x", 0.0), xml_f32(tag, "addMove11y", 0.0), xml_f32(tag, "addMove11z", 0.0)],
+            [xml_f32(tag, "addMove12x", 1.0), xml_f32(tag, "addMove12y", 1.0), xml_f32(tag, "addMove12z", 1.0)],
+        ];
+        let color = [
+            [xml_f32(tag, "color0r", 1.0), xml_f32(tag, "color0g", 1.0), xml_f32(tag, "color0b", 1.0), xml_f32(tag, "color0a", 1.0)],
+            [xml_f32(tag, "color1r", 1.0), xml_f32(tag, "color1g", 1.0), xml_f32(tag, "color1b", 1.0), xml_f32(tag, "color1a", 1.0)],
+            [xml_f32(tag, "color2r", 1.0), xml_f32(tag, "color2g", 1.0), xml_f32(tag, "color2b", 1.0), xml_f32(tag, "color2a", 1.0)],
+            [xml_f32(tag, "color3r", 1.0), xml_f32(tag, "color3g", 1.0), xml_f32(tag, "color3b", 1.0), xml_f32(tag, "color3a", 1.0)],
+        ];
+        out.push(AccessoryPart {
+            acc_type,
+            id,
+            parent_key,
+            add_move,
+            add_move2,
+            color,
+            hide_category,
+            no_shake,
+        });
+        acc_scan = &sub[a_end + 1..];
+    }
+}
+
 fn parse_more_accessories_xml(xml: &str, coordinates: &mut Vec<CoordinateData>) {
     let mut rest = xml;
     while let Some(s_start) = rest.find("<accessorySet") {
@@ -1387,44 +1427,7 @@ fn parse_more_accessories_xml(xml: &str, coordinates: &mut Vec<CoordinateData>) 
         let body = &after_set[body_start..body_start + s_end];
 
         if let Some(coord) = coordinates.get_mut(coord_idx) {
-            let mut acc_scan = body;
-            while let Some(a_start) = acc_scan.find("<accessory") {
-                let sub = &acc_scan[a_start..];
-                let Some(a_end) = sub.find('>') else { break };
-                let tag = &sub[..=a_end];
-                let acc_type = xml_attr(tag, "type").and_then(|s| s.parse::<i32>().ok()).unwrap_or(120);
-                let id = xml_attr(tag, "id").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-                let parent_key = xml_attr(tag, "parentKey").unwrap_or("").to_string();
-                let hide_category = xml_attr(tag, "hideCategory").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-                let no_shake = xml_attr(tag, "noShake").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
-                let add_move = [
-                    [xml_f32(tag, "addMove00x", 0.0), xml_f32(tag, "addMove00y", 0.0), xml_f32(tag, "addMove00z", 0.0)],
-                    [xml_f32(tag, "addMove01x", 0.0), xml_f32(tag, "addMove01y", 0.0), xml_f32(tag, "addMove01z", 0.0)],
-                    [xml_f32(tag, "addMove02x", 1.0), xml_f32(tag, "addMove02y", 1.0), xml_f32(tag, "addMove02z", 1.0)],
-                ];
-                let add_move2 = [
-                    [xml_f32(tag, "addMove10x", 0.0), xml_f32(tag, "addMove10y", 0.0), xml_f32(tag, "addMove10z", 0.0)],
-                    [xml_f32(tag, "addMove11x", 0.0), xml_f32(tag, "addMove11y", 0.0), xml_f32(tag, "addMove11z", 0.0)],
-                    [xml_f32(tag, "addMove12x", 1.0), xml_f32(tag, "addMove12y", 1.0), xml_f32(tag, "addMove12z", 1.0)],
-                ];
-                let color = [
-                    [xml_f32(tag, "color0r", 1.0), xml_f32(tag, "color0g", 1.0), xml_f32(tag, "color0b", 1.0), xml_f32(tag, "color0a", 1.0)],
-                    [xml_f32(tag, "color1r", 1.0), xml_f32(tag, "color1g", 1.0), xml_f32(tag, "color1b", 1.0), xml_f32(tag, "color1a", 1.0)],
-                    [xml_f32(tag, "color2r", 1.0), xml_f32(tag, "color2g", 1.0), xml_f32(tag, "color2b", 1.0), xml_f32(tag, "color2a", 1.0)],
-                    [xml_f32(tag, "color3r", 1.0), xml_f32(tag, "color3g", 1.0), xml_f32(tag, "color3b", 1.0), xml_f32(tag, "color3a", 1.0)],
-                ];
-                coord.accessories.push(AccessoryPart {
-                    acc_type,
-                    id,
-                    parent_key,
-                    add_move,
-                    add_move2,
-                    color,
-                    hide_category,
-                    no_shake,
-                });
-                acc_scan = &sub[a_end + 1..];
-            }
+            parse_accessory_xml_tags(body, &mut coord.accessories);
         }
         rest = &after_set[body_start + s_end + 15..];
     }
@@ -1471,26 +1474,27 @@ fn parse_pushup_body(v: &Value, fallback: &PushupBodySliders) -> PushupBodySlide
     }
 }
 
+fn parse_pushup_cloth_entry(cv: &Value, fallback_body: &PushupBodySliders) -> PushupClothConfig {
+    let m = val_map(cv);
+    PushupClothConfig {
+        enabled: val_bool(m.get("EnablePushup"), false),
+        firmness: val_f32_flex(m.get("Firmness"), 0.90),
+        lift: val_f32_flex(m.get("Lift"), 0.60),
+        push_together: val_f32_flex(m.get("PushTogether"), 0.55),
+        squeeze: val_f32_flex(m.get("Squeeze"), 0.60),
+        center_nipples: val_f32_flex(m.get("CenterNipples"), 0.50),
+        flatten_nipples: val_bool(m.get("FlattenNipples"), true),
+        use_advanced: val_bool(m.get("UseAdvanced"), false),
+        adv: parse_pushup_body(cv, fallback_body),
+    }
+}
+
 fn parse_pushup_cloth_map(v: &Value, fallback_body: &PushupBodySliders) -> HashMap<usize, PushupClothConfig> {
     let mut out = HashMap::new();
     if let Value::Map(entries) = v {
         for (k, cv) in entries {
             let Some(cidx) = k.as_i64().map(|n| n as usize) else { continue };
-            let m = val_map(cv);
-            out.insert(
-                cidx,
-                PushupClothConfig {
-                    enabled: val_bool(m.get("EnablePushup"), false),
-                    firmness: val_f32_flex(m.get("Firmness"), 0.90),
-                    lift: val_f32_flex(m.get("Lift"), 0.60),
-                    push_together: val_f32_flex(m.get("PushTogether"), 0.55),
-                    squeeze: val_f32_flex(m.get("Squeeze"), 0.60),
-                    center_nipples: val_f32_flex(m.get("CenterNipples"), 0.50),
-                    flatten_nipples: val_bool(m.get("FlattenNipples"), true),
-                    use_advanced: val_bool(m.get("UseAdvanced"), false),
-                    adv: parse_pushup_body(cv, fallback_body),
-                },
-            );
+            out.insert(cidx, parse_pushup_cloth_entry(cv, fallback_body));
         }
     }
     out
@@ -1580,29 +1584,191 @@ fn unpack_lz4_msgpack(mut v: Value) -> Option<Value> {
     Some(v)
 }
 
+fn parse_abm_single(val: &Value) -> Option<AbmBoneModifier> {
+    let fields = val.as_array()?;
+    if fields.is_empty() {
+        return None;
+    }
+    let scale = val_vec3(fields.first().as_ref(), [1.0, 1.0, 1.0]);
+    let length = val_f32(fields.get(1).as_ref(), 1.0);
+    let pos = val_vec3(fields.get(2).as_ref(), [0.0, 0.0, 0.0]);
+    let rot = val_vec3(fields.get(3).as_ref(), [0.0, 0.0, 0.0]);
+    Some(AbmBoneModifier {
+        scale,
+        length,
+        pos,
+        rot,
+    })
+}
+
 fn parse_abm_coords(val: &Value) -> Vec<AbmBoneModifier> {
     let Some(coords) = val.as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(coords.len());
-    for c in coords {
-        if let Some(fields) = c.as_array() {
-            if fields.is_empty() {
-                continue;
+    coords.iter().filter_map(parse_abm_single).collect()
+}
+
+fn parse_uar_plugin(kkex: &HashMap<&str, &Value>, uar_info: &mut Vec<UarResolveInfo>) {
+    if let Some(uar_map) = kkex
+        .get("com.bepis.sideloader.universalautoresolver")
+        .and_then(|v| kkex_plugin_map(v))
+    {
+        if let Some(Value::Array(items)) = uar_map.get("info") {
+            for item in items {
+                let decoded = match item {
+                    Value::Binary(b) => unpack_msgpack(b).ok(),
+                    Value::Map(_) => Some(item.clone()),
+                    _ => None,
+                };
+                if let Some(ref dv) = decoded {
+                    let dm = val_map(dv);
+                    let mod_id = val_str(dm.get("ModID"));
+                    let slot = val_i32(dm.get("Slot"), -1);
+                    let property = val_str(dm.get("Property"));
+                    let category_no = val_i32(dm.get("CategoryNo"), 0);
+                    if !mod_id.is_empty() && slot >= 0 && !property.is_empty() {
+                        uar_info.push(UarResolveInfo {
+                            mod_id,
+                            slot,
+                            property,
+                            category_no,
+                        });
+                    }
+                }
             }
-            let scale = val_vec3(fields.first().as_ref(), [1.0, 1.0, 1.0]);
-            let length = val_f32(fields.get(1).as_ref(), 1.0);
-            let pos = val_vec3(fields.get(2).as_ref(), [0.0, 0.0, 0.0]);
-            let rot = val_vec3(fields.get(3).as_ref(), [0.0, 0.0, 0.0]);
-            out.push(AbmBoneModifier {
-                scale,
-                length,
-                pos,
-                rot,
-            });
         }
     }
-    out
+}
+
+fn parse_me_plugin(
+    kkex: &HashMap<&str, &Value>,
+    me_textures: &mut HashMap<i32, Vec<u8>>,
+    me_tex_props: &mut Vec<MatTexOverride>,
+    me_float_props: &mut Vec<MatFloatOverride>,
+    me_color_props: &mut Vec<MatColorOverride>,
+    me_renderer_props: &mut Vec<MatRendererOverride>,
+    me_shader_props: &mut Vec<MatShaderOverride>,
+) {
+    let Some(me_map) = kkex
+        .get("com.deathweasel.bepinex.materialeditor")
+        .and_then(|v| kkex_plugin_map(v))
+    else {
+        return;
+    };
+    if let Some(Value::Binary(tb)) = me_map.get("TextureDictionary") {
+        if let Ok(Value::Map(entries)) = unpack_msgpack(tb) {
+            for (k, v) in entries {
+                if let (Some(tid), Value::Binary(png)) = (k.as_i64(), v) {
+                    me_textures.insert(tid as i32, png);
+                }
+            }
+        }
+    }
+    if let Some(Value::Binary(tb)) = me_map.get("MaterialTexturePropertyList") {
+        if let Ok(Value::Array(arr)) = unpack_msgpack(tb) {
+            for row in arr {
+                let rm = val_map(&row);
+                let tid = val_i32(rm.get("TexID"), -1);
+                if tid >= 0 {
+                    me_tex_props.push(MatTexOverride {
+                        object_type: val_i32(rm.get("ObjectType"), 0),
+                        coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
+                        slot: val_i32(rm.get("Slot"), 0),
+                        mat_name: val_str(rm.get("MaterialName")),
+                        property: val_str(rm.get("Property")),
+                        tex_id: tid,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(Value::Binary(fb)) = me_map.get("MaterialFloatPropertyList") {
+        if let Ok(Value::Array(arr)) = unpack_msgpack(fb) {
+            for row in arr {
+                let rm = val_map(&row);
+                me_float_props.push(MatFloatOverride {
+                    object_type: val_i32(rm.get("ObjectType"), 0),
+                    coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
+                    slot: val_i32(rm.get("Slot"), 0),
+                    mat_name: val_str(rm.get("MaterialName")),
+                    property: val_str(rm.get("Property")),
+                    value: val_f32_flex(rm.get("Value"), 0.0),
+                });
+            }
+        }
+    }
+    if let Some(Value::Binary(cb)) = me_map.get("MaterialColorPropertyList") {
+        if let Ok(Value::Array(arr)) = unpack_msgpack(cb) {
+            for row in arr {
+                let rm = val_map(&row);
+                me_color_props.push(MatColorOverride {
+                    object_type: val_i32(rm.get("ObjectType"), 0),
+                    coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
+                    slot: val_i32(rm.get("Slot"), 0),
+                    mat_name: val_str(rm.get("MaterialName")),
+                    property: val_str(rm.get("Property")),
+                    color: val_color(rm.get("Value"), [1.0; 4]),
+                });
+            }
+        }
+    }
+    if let Some(Value::Binary(rb)) = me_map.get("RendererPropertyList") {
+        if let Ok(Value::Array(arr)) = unpack_msgpack(rb) {
+            for row in arr {
+                let rm = val_map(&row);
+                let val_s = match rm.get("Value") {
+                    Some(Value::String(s)) => s.as_str().unwrap_or("").to_string(),
+                    Some(v) => v
+                        .as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| v.as_bool().map(|b| if b { "1".to_string() } else { "0".to_string() }))
+                        .unwrap_or_default(),
+                    None => String::new(),
+                };
+                me_renderer_props.push(MatRendererOverride {
+                    object_type: val_i32(rm.get("ObjectType"), 0),
+                    coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
+                    slot: val_i32(rm.get("Slot"), 0),
+                    renderer_name: val_str(rm.get("RendererName")),
+                    property: val_i32(rm.get("Property"), -1),
+                    value: val_s,
+                });
+            }
+        }
+    }
+    if let Some(Value::Binary(sb)) = me_map.get("MaterialShaderList") {
+        if let Ok(Value::Array(arr)) = unpack_msgpack(sb) {
+            for row in arr {
+                let rm = val_map(&row);
+                let shader_name = val_str(rm.get("ShaderName"));
+                if !shader_name.is_empty() {
+                    me_shader_props.push(MatShaderOverride {
+                        object_type: val_i32(rm.get("ObjectType"), 0),
+                        coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
+                        slot: val_i32(rm.get("Slot"), 0),
+                        mat_name: val_str(rm.get("MaterialName")),
+                        shader_name,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn parse_kcox_slot_entry(sv: &Value) -> Option<(Vec<u8>, bool)> {
+    if let Value::Array(pair) = sv {
+        if let Some(Value::Binary(png)) = pair.first() {
+            if !png.is_empty() {
+                let ovr = pair.get(1).and_then(|b| b.as_bool()).unwrap_or(false);
+                return Some((png.clone(), ovr));
+            }
+        }
+    } else if let Value::Binary(png) = sv {
+        if !png.is_empty() {
+            return Some((png.clone(), false));
+        }
+    }
+    None
 }
 
 fn parse_kkex(
@@ -1640,140 +1806,18 @@ fn parse_kkex(
     }
 
     // 2. Sideloader UniversalAutoResolver
-    if let Some(uar_map) = kkex
-        .get("com.bepis.sideloader.universalautoresolver")
-        .and_then(|v| kkex_plugin_map(v))
-    {
-        if let Some(Value::Array(items)) = uar_map.get("info") {
-            for item in items {
-                let decoded = match item {
-                    Value::Binary(b) => unpack_msgpack(b).ok(),
-                    Value::Map(_) => Some(item.clone()),
-                    _ => None,
-                };
-                if let Some(ref dv) = decoded {
-                    let dm = val_map(dv);
-                    let mod_id = val_str(dm.get("ModID"));
-                    let slot = val_i32(dm.get("Slot"), -1);
-                    let property = val_str(dm.get("Property"));
-                    let category_no = val_i32(dm.get("CategoryNo"), 0);
-                    if !mod_id.is_empty() && slot >= 0 && !property.is_empty() {
-                        uar_info.push(UarResolveInfo {
-                            mod_id,
-                            slot,
-                            property,
-                            category_no,
-                        });
-                    }
-                }
-            }
-        }
-    }
+    parse_uar_plugin(&kkex, uar_info);
 
     // 3. MaterialEditor (textures, float/color/tex overrides)
-    if let Some(me_map) = kkex
-        .get("com.deathweasel.bepinex.materialeditor")
-        .and_then(|v| kkex_plugin_map(v))
-    {
-        if let Some(Value::Binary(tb)) = me_map.get("TextureDictionary") {
-            if let Ok(Value::Map(entries)) = unpack_msgpack(tb) {
-                for (k, v) in entries {
-                    if let (Some(tid), Value::Binary(png)) = (k.as_i64(), v) {
-                        me_textures.insert(tid as i32, png);
-                    }
-                }
-            }
-        }
-        if let Some(Value::Binary(tb)) = me_map.get("MaterialTexturePropertyList") {
-            if let Ok(Value::Array(arr)) = unpack_msgpack(tb) {
-                for row in arr {
-                    let rm = val_map(&row);
-                    let tid = val_i32(rm.get("TexID"), -1);
-                    if tid >= 0 {
-                        me_tex_props.push(MatTexOverride {
-                            object_type: val_i32(rm.get("ObjectType"), 0),
-                            coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
-                            slot: val_i32(rm.get("Slot"), 0),
-                            mat_name: val_str(rm.get("MaterialName")),
-                            property: val_str(rm.get("Property")),
-                            tex_id: tid,
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(Value::Binary(fb)) = me_map.get("MaterialFloatPropertyList") {
-            if let Ok(Value::Array(arr)) = unpack_msgpack(fb) {
-                for row in arr {
-                    let rm = val_map(&row);
-                    me_float_props.push(MatFloatOverride {
-                        object_type: val_i32(rm.get("ObjectType"), 0),
-                        coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
-                        slot: val_i32(rm.get("Slot"), 0),
-                        mat_name: val_str(rm.get("MaterialName")),
-                        property: val_str(rm.get("Property")),
-                        value: val_f32_flex(rm.get("Value"), 0.0),
-                    });
-                }
-            }
-        }
-        if let Some(Value::Binary(cb)) = me_map.get("MaterialColorPropertyList") {
-            if let Ok(Value::Array(arr)) = unpack_msgpack(cb) {
-                for row in arr {
-                    let rm = val_map(&row);
-                    me_color_props.push(MatColorOverride {
-                        object_type: val_i32(rm.get("ObjectType"), 0),
-                        coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
-                        slot: val_i32(rm.get("Slot"), 0),
-                        mat_name: val_str(rm.get("MaterialName")),
-                        property: val_str(rm.get("Property")),
-                        color: val_color(rm.get("Value"), [1.0; 4]),
-                    });
-                }
-            }
-        }
-        if let Some(Value::Binary(rb)) = me_map.get("RendererPropertyList") {
-            if let Ok(Value::Array(arr)) = unpack_msgpack(rb) {
-                for row in arr {
-                    let rm = val_map(&row);
-                    let val_s = match rm.get("Value") {
-                        Some(Value::String(s)) => s.as_str().unwrap_or("").to_string(),
-                        Some(v) => v
-                            .as_i64()
-                            .map(|n| n.to_string())
-                            .or_else(|| v.as_bool().map(|b| if b { "1".to_string() } else { "0".to_string() }))
-                            .unwrap_or_default(),
-                        None => String::new(),
-                    };
-                    me_renderer_props.push(MatRendererOverride {
-                        object_type: val_i32(rm.get("ObjectType"), 0),
-                        coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
-                        slot: val_i32(rm.get("Slot"), 0),
-                        renderer_name: val_str(rm.get("RendererName")),
-                        property: val_i32(rm.get("Property"), -1),
-                        value: val_s,
-                    });
-                }
-            }
-        }
-        if let Some(Value::Binary(sb)) = me_map.get("MaterialShaderList") {
-            if let Ok(Value::Array(arr)) = unpack_msgpack(sb) {
-                for row in arr {
-                    let rm = val_map(&row);
-                    let shader_name = val_str(rm.get("ShaderName"));
-                    if !shader_name.is_empty() {
-                        me_shader_props.push(MatShaderOverride {
-                            object_type: val_i32(rm.get("ObjectType"), 0),
-                            coord_idx: val_i32(rm.get("CoordinateIndex"), 0),
-                            slot: val_i32(rm.get("Slot"), 0),
-                            mat_name: val_str(rm.get("MaterialName")),
-                            shader_name,
-                        });
-                    }
-                }
-            }
-        }
-    }
+    parse_me_plugin(
+        &kkex,
+        me_textures,
+        me_tex_props,
+        me_float_props,
+        me_color_props,
+        me_renderer_props,
+        me_shader_props,
+    );
 
     // 4. HairAccessoryCustomizer
     if let Some(ha_map) = kkex
@@ -1834,17 +1878,8 @@ fn parse_kkex(
                     if let Value::Map(slots_m) = cv {
                         for (sk, sv) in slots_m {
                             let Some(slot_name) = sk.as_str().map(|s| s.to_string()) else { continue };
-                            if let Value::Array(pair) = sv {
-                                if let Some(Value::Binary(png)) = pair.first() {
-                                    if !png.is_empty() {
-                                        let ovr = pair.get(1).and_then(|b| b.as_bool()).unwrap_or(false);
-                                        kcox_overlays.insert((cidx, slot_name), (png.clone(), ovr));
-                                    }
-                                }
-                            } else if let Value::Binary(png) = sv {
-                                if !png.is_empty() {
-                                    kcox_overlays.insert((cidx, slot_name), (png.clone(), false));
-                                }
+                            if let Some(entry) = parse_kcox_slot_entry(&sv) {
+                                kcox_overlays.insert((cidx, slot_name), entry);
                             }
                         }
                     }
@@ -2052,6 +2087,639 @@ pub fn peek_card_summary(path: &Path) -> Option<(String, Vec<u8>)> {
     Some((s.name, s.thumb_png))
 }
 
+pub fn accessory_type_name(acc_type: i32) -> &'static str {
+    match acc_type {
+        121 => "Hair",
+        122 => "Head",
+        123 => "Face",
+        124 => "Neck",
+        125 => "Body",
+        126 => "Waist",
+        127 => "Leg",
+        128 => "Arm",
+        129 => "Hand",
+        130 => "Kokan",
+        _ => "Accessory",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CoordinateSummary {
+    pub name: String,
+    pub thumb_png: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KoikatsuCoordinate {
+    pub file_path: String,
+    pub marker: String,
+    pub version: String,
+    pub product_no: i32,
+    pub name: String,
+    pub thumb_png: Vec<u8>,
+    pub coordinate: CoordinateData,
+    pub uar_info: Vec<UarResolveInfo>,
+    pub me_textures: HashMap<i32, Vec<u8>>,
+    pub me_tex_props: Vec<MatTexOverride>,
+    pub me_float_props: Vec<MatFloatOverride>,
+    pub me_color_props: Vec<MatColorOverride>,
+    pub me_renderer_props: Vec<MatRendererOverride>,
+    pub me_shader_props: Vec<MatShaderOverride>,
+    pub hair_acc_custom: HashMap<usize, HairAccCustomInfo>,
+    pub pushup_bra: Option<PushupClothConfig>,
+    pub pushup_top: Option<PushupClothConfig>,
+    pub kcox_overlays: HashMap<String, (Vec<u8>, bool)>,
+    pub abm_bone_data: HashMap<String, AbmBoneModifier>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CostumeApplySelection {
+    pub apply_clothes: [bool; 9],
+    pub apply_accessories: Vec<bool>,
+    pub replace_existing_accessories: bool,
+}
+
+impl CostumeApplySelection {
+    pub fn all_for(coord: &CoordinateData) -> Self {
+        Self {
+            apply_clothes: [true; 9],
+            apply_accessories: coord.accessories.iter().map(|a| a.acc_type > 120).collect(),
+            replace_existing_accessories: true,
+        }
+    }
+}
+
+fn is_coordinate_marker(marker: &str) -> bool {
+    marker.contains("KoiKatuClothes")
+        || marker.contains("KoikatsuClothes")
+        || marker.contains("KKS_Clothes")
+}
+
+/// Fast metadata + thumbnail reader for coordinate (.png) costume cards.
+pub fn peek_coordinate_meta(path: &Path) -> Option<CoordinateSummary> {
+    let data = std::fs::read(path).ok()?;
+    let iend = find_png_iend_end(&data)?;
+    if iend + 8 >= data.len() {
+        return None;
+    }
+    let mut pos = iend;
+    let _prod = read_i32(&data, &mut pos).ok()?;
+    let marker = read_7bit_str(&data, &mut pos).ok()?;
+    if !is_coordinate_marker(&marker) {
+        return None;
+    }
+    let _ver = read_7bit_str(&data, &mut pos).ok()?;
+    let coord_name = read_7bit_str(&data, &mut pos).ok()?;
+    let name = if coord_name.trim().is_empty() {
+        path.file_stem()?.to_string_lossy().into_owned()
+    } else {
+        coord_name
+    };
+    Some(CoordinateSummary {
+        name,
+        thumb_png: data[..iend].to_vec(),
+    })
+}
+
+fn parse_coordinate_kkex(
+    chunk: &[u8],
+    coord: &mut CoordinateData,
+    uar_info: &mut Vec<UarResolveInfo>,
+    me_textures: &mut HashMap<i32, Vec<u8>>,
+    me_tex_props: &mut Vec<MatTexOverride>,
+    me_float_props: &mut Vec<MatFloatOverride>,
+    me_color_props: &mut Vec<MatColorOverride>,
+    me_renderer_props: &mut Vec<MatRendererOverride>,
+    me_shader_props: &mut Vec<MatShaderOverride>,
+    hair_acc_custom: &mut HashMap<usize, HairAccCustomInfo>,
+    pushup_bra: &mut Option<PushupClothConfig>,
+    pushup_top: &mut Option<PushupClothConfig>,
+    kcox_overlays: &mut HashMap<String, (Vec<u8>, bool)>,
+    abm_bone_data: &mut HashMap<String, AbmBoneModifier>,
+) {
+    let root = match unpack_msgpack(chunk) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::logger::warn("coord_kkex", format!("failed unpacking coordinate KKEX chunk: {e}"));
+            return;
+        }
+    };
+    let kkex = val_map(&root);
+
+    // 1. MoreAccessories (coordinate cards place <accessory .../> directly under <additionalAccessories>)
+    if let Some(ma_val) = kkex.get("moreAccessories").and_then(|v| kkex_plugin_map(v)) {
+        let xml = val_str(ma_val.get("additionalAccessories"));
+        if !xml.is_empty() {
+            if xml.contains("<accessorySet") {
+                let mut tmp = vec![std::mem::take(coord)];
+                parse_more_accessories_xml(&xml, &mut tmp);
+                *coord = tmp.into_iter().next().unwrap_or_default();
+            } else {
+                parse_accessory_xml_tags(&xml, &mut coord.accessories);
+            }
+        }
+    }
+
+    // 2. Sideloader UniversalAutoResolver
+    parse_uar_plugin(&kkex, uar_info);
+
+    // 3. MaterialEditor
+    parse_me_plugin(
+        &kkex,
+        me_textures,
+        me_tex_props,
+        me_float_props,
+        me_color_props,
+        me_renderer_props,
+        me_shader_props,
+    );
+
+    // 4. HairAccessoryCustomizer ("CoordinateHairAccessories")
+    if let Some(ha_map) = kkex
+        .get("com.deathweasel.bepinex.hairaccessorycustomizer")
+        .and_then(|v| kkex_plugin_map(v))
+    {
+        if let Some(Value::Binary(hb)) = ha_map.get("CoordinateHairAccessories") {
+            if let Ok(Value::Map(slots_m)) = unpack_msgpack(hb) {
+                for (sk, sv) in slots_m {
+                    let Some(sidx) = sk.as_i64().map(|n| n as usize) else { continue };
+                    let sm = val_map(&sv);
+                    hair_acc_custom.insert(
+                        sidx,
+                        HairAccCustomInfo {
+                            hair_gloss: val_bool(sm.get("HairGloss"), true),
+                            color_match: val_bool(sm.get("ColorMatch"), false),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Pushup ("PushupCoordinate_BraData" / "PushupCoordinate_TopData")
+    if let Some(pu_map) = kkex
+        .get("com.deathweasel.bepinex.pushup")
+        .and_then(|v| kkex_plugin_map(v))
+    {
+        let fallback_body = PushupBodySliders::default();
+        if let Some(Value::Binary(bb)) = pu_map.get("PushupCoordinate_BraData") {
+            if let Ok(bv) = unpack_msgpack(bb) {
+                *pushup_bra = Some(parse_pushup_cloth_entry(&bv, &fallback_body));
+            }
+        }
+        if let Some(Value::Binary(tb)) = pu_map.get("PushupCoordinate_TopData") {
+            if let Ok(tv) = unpack_msgpack(tb) {
+                *pushup_top = Some(parse_pushup_cloth_entry(&tv, &fallback_body));
+            }
+        }
+    }
+
+    // 6. KCOX ("Overlays" maps slot_name -> [png, ovr] directly)
+    if let Some(kcox_map) = kkex.get("KCOX").and_then(|v| kkex_plugin_map(v)) {
+        if let Some(Value::Binary(ob)) = kcox_map.get("Overlays") {
+            if let Ok(Value::Map(slots_m)) = unpack_msgpack(ob) {
+                for (sk, sv) in slots_m {
+                    let Some(slot_name) = sk.as_str().map(|s| s.to_string()) else { continue };
+                    if let Some(entry) = parse_kcox_slot_entry(&sv) {
+                        kcox_overlays.insert(slot_name, entry);
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. KKABMPlugin (coordinate ABMData maps bone_name -> [scale, len, pos, rot])
+    if let Some(abm_map) = kkex
+        .get("KKABMPlugin.ABMData")
+        .and_then(|v| kkex_plugin_map(v))
+    {
+        if let Some(bd_val) = abm_map.get("boneData") {
+            if let Some(decoded) = unpack_lz4_msgpack((*bd_val).clone()) {
+                if let Value::Map(entries) = decoded {
+                    for (k, v) in entries {
+                        if let Some(bname) = k.as_str() {
+                            if let Some(m) = parse_abm_single(&v) {
+                                abm_bone_data.insert(bname.to_string(), m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn load_coordinate(path: &Path) -> Result<KoikatsuCoordinate, String> {
+    let data = std::fs::read(path).map_err(|e| format!("Failed to read coordinate {}: {e}", path.display()))?;
+    let iend = find_png_iend_end(&data).ok_or_else(|| "Not a valid PNG file".to_string())?;
+    let thumb_png = data[..iend].to_vec();
+
+    if iend + 8 >= data.len() {
+        return Err("No Koikatsu coordinate data after PNG IEND".into());
+    }
+
+    let mut pos = iend;
+    let product_no = read_i32(&data, &mut pos)?;
+    let marker = read_7bit_str(&data, &mut pos)?;
+    if !is_coordinate_marker(&marker) {
+        return Err(format!("Unsupported coordinate marker: {marker}"));
+    }
+    let version = read_7bit_str(&data, &mut pos)?;
+    let raw_name = read_7bit_str(&data, &mut pos)?;
+    let name = if raw_name.trim().is_empty() {
+        path.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Coordinate".to_string())
+    } else {
+        raw_name
+    };
+
+    let clen = read_i32(&data, &mut pos)? as usize;
+    if pos + clen > data.len() {
+        return Err("Coordinate payload extends past EOF".into());
+    }
+    let mut coordinate = parse_coordinate_blob(&data[pos..pos + clen])?;
+    pos += clen;
+
+    let mut uar_info = Vec::new();
+    let mut me_textures = HashMap::new();
+    let mut me_tex_props = Vec::new();
+    let mut me_float_props = Vec::new();
+    let mut me_color_props = Vec::new();
+    let mut me_renderer_props = Vec::new();
+    let mut me_shader_props = Vec::new();
+    let mut hair_acc_custom = HashMap::new();
+    let mut pushup_bra = None;
+    let mut pushup_top = None;
+    let mut kcox_overlays = HashMap::new();
+    let mut abm_bone_data = HashMap::new();
+
+    if pos < data.len() {
+        if let Ok(tag) = read_7bit_str(&data, &mut pos) {
+            if tag == "KKEx" && pos + 8 <= data.len() {
+                let _kver = read_i32(&data, &mut pos)?;
+                let klen = read_i32(&data, &mut pos)? as usize;
+                if pos + klen <= data.len() {
+                    parse_coordinate_kkex(
+                        &data[pos..pos + klen],
+                        &mut coordinate,
+                        &mut uar_info,
+                        &mut me_textures,
+                        &mut me_tex_props,
+                        &mut me_float_props,
+                        &mut me_color_props,
+                        &mut me_renderer_props,
+                        &mut me_shader_props,
+                        &mut hair_acc_custom,
+                        &mut pushup_bra,
+                        &mut pushup_top,
+                        &mut kcox_overlays,
+                        &mut abm_bone_data,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(KoikatsuCoordinate {
+        file_path: path.to_string_lossy().into_owned(),
+        marker,
+        version,
+        product_no,
+        name,
+        thumb_png,
+        coordinate,
+        uar_info,
+        me_textures,
+        me_tex_props,
+        me_float_props,
+        me_color_props,
+        me_renderer_props,
+        me_shader_props,
+        hair_acc_custom,
+        pushup_bra,
+        pushup_top,
+        kcox_overlays,
+        abm_bone_data,
+    })
+}
+
+fn cloth_slot_uar_prefixes(slot: usize) -> &'static [&'static str] {
+    match slot {
+        0 => &[
+            "ChaFileClothes.ClothesTop",
+            "ChaFileClothes.ClothesJacketSub",
+            "ChaFileClothes.ClothesSailorSub",
+            "ChaFileClothes.ClothesSubParts",
+        ],
+        1 => &["ChaFileClothes.ClothesBot"],
+        2 => &["ChaFileClothes.ClothesBra"],
+        3 => &["ChaFileClothes.ClothesShorts"],
+        4 => &["ChaFileClothes.ClothesGloves"],
+        5 => &["ChaFileClothes.ClothesPants", "ChaFileClothes.ClothesPanst"],
+        6 => &["ChaFileClothes.ClothesSocks"],
+        7 => &["ChaFileClothes.ClothesShoesInner"],
+        8 => &["ChaFileClothes.ClothesShoesOuter"],
+        _ => &[],
+    }
+}
+
+fn cloth_slot_kcox_keys(slot: usize) -> &'static [&'static str] {
+    match slot {
+        0 => &["ct_clothesTop", "ct_top_parts_A", "ct_top_parts_B", "ct_top_parts_C"],
+        1 => &["ct_clothesBot"],
+        2 => &["ct_bra"],
+        3 => &["ct_shorts"],
+        4 => &["ct_gloves"],
+        5 => &["ct_panst"],
+        6 => &["ct_socks"],
+        7 => &["ct_shoes_inner"],
+        8 => &["ct_shoes_outer"],
+        _ => &[],
+    }
+}
+
+fn uar_matches_cloth_slot(prop: &str, outfit_prefix: &str, slot: usize) -> bool {
+    let Some(rest) = prop.strip_prefix(outfit_prefix) else {
+        return false;
+    };
+    cloth_slot_uar_prefixes(slot).iter().any(|p| rest.starts_with(p))
+}
+
+impl KoikatsuCard {
+    /// Apply all or selected parts of a `KoikatsuCoordinate` into `self.coordinates[coord_idx]`,
+    /// preserving UAR mod refs, MaterialEditor overrides/textures, KCOX overlays, Pushup, HairAcc, and ABM.
+    pub fn apply_coordinate(
+        &mut self,
+        coord_idx: usize,
+        src: &KoikatsuCoordinate,
+        selection: Option<&CostumeApplySelection>,
+    ) {
+        let default_sel = CostumeApplySelection::all_for(&src.coordinate);
+        let sel = selection.unwrap_or(&default_sel);
+
+        while self.coordinates.len() <= coord_idx {
+            self.coordinates.push(CoordinateData::default());
+        }
+        let target_outfit_prefix = format!("outfit{coord_idx}.");
+
+        // Ensure MaterialEditor texture IDs from `src` never collide with existing card textures.
+        let mut next_tid = self.me_textures.keys().copied().max().unwrap_or(0) + 1;
+        let mut tid_remap: HashMap<i32, i32> = HashMap::new();
+        let mut remap_tid = |src_tid: i32, card_textures: &mut HashMap<i32, Vec<u8>>| -> i32 {
+            if let Some(&mapped) = tid_remap.get(&src_tid) {
+                return mapped;
+            }
+            if let Some(png) = src.me_textures.get(&src_tid) {
+                let assigned = next_tid;
+                next_tid += 1;
+                card_textures.insert(assigned, png.clone());
+                tid_remap.insert(src_tid, assigned);
+                assigned
+            } else {
+                src_tid
+            }
+        };
+
+        // 1. Clothing slots 0..9
+        {
+            let target_coord = &mut self.coordinates[coord_idx];
+            if target_coord.parts.len() < 9 {
+                target_coord.parts.resize(9, ClothPart::default());
+            }
+            for slot in 0..9 {
+                if !sel.apply_clothes[slot] {
+                    continue;
+                }
+                if let Some(sp) = src.coordinate.parts.get(slot) {
+                    target_coord.parts[slot] = sp.clone();
+                } else {
+                    target_coord.parts[slot] = ClothPart::default();
+                }
+                if slot == 0 {
+                    target_coord.sub_parts_id = src.coordinate.sub_parts_id.clone();
+                } else if slot == 2 {
+                    target_coord.hide_bra_opt = src.coordinate.hide_bra_opt;
+                } else if slot == 3 {
+                    target_coord.hide_shorts_opt = src.coordinate.hide_shorts_opt;
+                }
+            }
+        }
+
+        for slot in 0..9 {
+            if !sel.apply_clothes[slot] {
+                continue;
+            }
+            // UAR
+            self.uar_info
+                .retain(|u| !uar_matches_cloth_slot(&u.property, &target_outfit_prefix, slot));
+            for u in &src.uar_info {
+                if uar_matches_cloth_slot(&u.property, "", slot) {
+                    self.uar_info.push(UarResolveInfo {
+                        mod_id: u.mod_id.clone(),
+                        slot: u.slot,
+                        property: format!("{target_outfit_prefix}{}", u.property),
+                        category_no: u.category_no,
+                    });
+                }
+            }
+            // KCOX
+            for &kkey in cloth_slot_kcox_keys(slot) {
+                self.kcox_overlays.remove(&(coord_idx, kkey.to_string()));
+                if let Some(ov) = src.kcox_overlays.get(kkey) {
+                    self.kcox_overlays.insert((coord_idx, kkey.to_string()), ov.clone());
+                }
+            }
+            // Pushup
+            if slot == 0 {
+                if let Some(cfg) = &src.pushup_top {
+                    self.pushup.has_data = true;
+                    self.pushup.top.insert(coord_idx, cfg.clone());
+                } else {
+                    self.pushup.top.remove(&coord_idx);
+                }
+            } else if slot == 2 {
+                if let Some(cfg) = &src.pushup_bra {
+                    self.pushup.has_data = true;
+                    self.pushup.bra.insert(coord_idx, cfg.clone());
+                } else {
+                    self.pushup.bra.remove(&coord_idx);
+                }
+            }
+            // MaterialEditor (object_type == 1, slot)
+            let slot_i = slot as i32;
+            let cidx_i = coord_idx as i32;
+            self.me_tex_props
+                .retain(|o| !(o.object_type == 1 && o.coord_idx == cidx_i && o.slot == slot_i));
+            self.me_float_props
+                .retain(|o| !(o.object_type == 1 && o.coord_idx == cidx_i && o.slot == slot_i));
+            self.me_color_props
+                .retain(|o| !(o.object_type == 1 && o.coord_idx == cidx_i && o.slot == slot_i));
+            self.me_renderer_props
+                .retain(|o| !(o.object_type == 1 && o.coord_idx == cidx_i && o.slot == slot_i));
+            self.me_shader_props
+                .retain(|o| !(o.object_type == 1 && o.coord_idx == cidx_i && o.slot == slot_i));
+
+            for o in &src.me_tex_props {
+                if o.object_type == 1 && o.slot == slot_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    copy.tex_id = remap_tid(o.tex_id, &mut self.me_textures);
+                    self.me_tex_props.push(copy);
+                }
+            }
+            for o in &src.me_float_props {
+                if o.object_type == 1 && o.slot == slot_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    self.me_float_props.push(copy);
+                }
+            }
+            for o in &src.me_color_props {
+                if o.object_type == 1 && o.slot == slot_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    self.me_color_props.push(copy);
+                }
+            }
+            for o in &src.me_renderer_props {
+                if o.object_type == 1 && o.slot == slot_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    self.me_renderer_props.push(copy);
+                }
+            }
+            for o in &src.me_shader_props {
+                if o.object_type == 1 && o.slot == slot_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    self.me_shader_props.push(copy);
+                }
+            }
+        }
+
+        // 2. Accessories
+        let cidx_i = coord_idx as i32;
+        if sel.replace_existing_accessories {
+            self.coordinates[coord_idx].accessories = vec![AccessoryPart::default(); 20];
+            let acc_prefix = format!("{target_outfit_prefix}accessory");
+            self.uar_info.retain(|u| !u.property.starts_with(&acc_prefix));
+            self.me_tex_props
+                .retain(|o| !(o.object_type == 2 && o.coord_idx == cidx_i));
+            self.me_float_props
+                .retain(|o| !(o.object_type == 2 && o.coord_idx == cidx_i));
+            self.me_color_props
+                .retain(|o| !(o.object_type == 2 && o.coord_idx == cidx_i));
+            self.me_renderer_props
+                .retain(|o| !(o.object_type == 2 && o.coord_idx == cidx_i));
+            self.me_shader_props
+                .retain(|o| !(o.object_type == 2 && o.coord_idx == cidx_i));
+            self.hair_acc_custom.retain(|&(c, _), _| c != coord_idx);
+        }
+
+        let mut copy_acc_ext = |old_slot: usize, new_slot: usize| {
+            let old_pref = format!("accessory{old_slot}.");
+            let new_pref = format!("{target_outfit_prefix}accessory{new_slot}.");
+            for u in &src.uar_info {
+                if let Some(tail) = u.property.strip_prefix(&old_pref) {
+                    self.uar_info.push(UarResolveInfo {
+                        mod_id: u.mod_id.clone(),
+                        slot: u.slot,
+                        property: format!("{new_pref}{tail}"),
+                        category_no: u.category_no,
+                    });
+                }
+            }
+            let old_i = old_slot as i32;
+            let new_i = new_slot as i32;
+            for o in &src.me_tex_props {
+                if o.object_type == 2 && o.slot == old_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    copy.slot = new_i;
+                    copy.tex_id = remap_tid(o.tex_id, &mut self.me_textures);
+                    self.me_tex_props.push(copy);
+                }
+            }
+            for o in &src.me_float_props {
+                if o.object_type == 2 && o.slot == old_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    copy.slot = new_i;
+                    self.me_float_props.push(copy);
+                }
+            }
+            for o in &src.me_color_props {
+                if o.object_type == 2 && o.slot == old_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    copy.slot = new_i;
+                    self.me_color_props.push(copy);
+                }
+            }
+            for o in &src.me_renderer_props {
+                if o.object_type == 2 && o.slot == old_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    copy.slot = new_i;
+                    self.me_renderer_props.push(copy);
+                }
+            }
+            for o in &src.me_shader_props {
+                if o.object_type == 2 && o.slot == old_i {
+                    let mut copy = o.clone();
+                    copy.coord_idx = cidx_i;
+                    copy.slot = new_i;
+                    self.me_shader_props.push(copy);
+                }
+            }
+            if let Some(ha) = src.hair_acc_custom.get(&old_slot) {
+                self.hair_acc_custom.insert((coord_idx, new_slot), ha.clone());
+            } else {
+                self.hair_acc_custom.remove(&(coord_idx, new_slot));
+            }
+        };
+
+        for (old_slot, ap) in src.coordinate.accessories.iter().enumerate() {
+            if !sel.apply_accessories.get(old_slot).copied().unwrap_or(false) || ap.acc_type <= 120 {
+                continue;
+            }
+            let target_acc = &mut self.coordinates[coord_idx].accessories;
+            let new_slot = if sel.replace_existing_accessories {
+                if target_acc.len() <= old_slot {
+                    target_acc.resize(old_slot + 1, AccessoryPart::default());
+                }
+                old_slot
+            } else if let Some(free) = target_acc.iter().position(|x| x.acc_type <= 120) {
+                free
+            } else {
+                target_acc.push(AccessoryPart::default());
+                target_acc.len() - 1
+            };
+            target_acc[new_slot] = ap.clone();
+            copy_acc_ext(old_slot, new_slot);
+        }
+
+        // 3. Coordinate ABM bone modifiers (e.g. skirt bone length/scale)
+        if sel.apply_clothes[0] || sel.apply_clothes[1] {
+            for (bname, mods) in self.abm_bone_data.iter_mut() {
+                if (bname.starts_with("cf_d_sk_") || bname.starts_with("cf_j_sk_"))
+                    && coord_idx < mods.len()
+                {
+                    mods[coord_idx] = AbmBoneModifier::default();
+                }
+            }
+            for (bname, m) in &src.abm_bone_data {
+                let entry = self.abm_bone_data.entry(bname.clone()).or_default();
+                if entry.len() <= coord_idx {
+                    entry.resize(coord_idx + 1, AbmBoneModifier::default());
+                }
+                entry[coord_idx] = m.clone();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2159,6 +2827,170 @@ mod tests {
             assert_eq!(card.custom.body.paint_id, [5, 506]);
             assert_eq!(card.custom.body.paint_layout_id, [1, 2]);
             assert!((card.custom.body.paint_layout[0][3] - 0.9645).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn parses_and_applies_coordinate_cards() {
+        let p_lazy = Path::new("Lazy.png");
+        let mut card = if p_lazy.exists() {
+            load_card(p_lazy).expect("Lazy.png should parse")
+        } else {
+            KoikatsuCard {
+                file_path: String::new(),
+                marker: "Test".into(),
+                version: "0.0.0".into(),
+                product_no: 100,
+                card_png_bytes: vec![],
+                face_png_bytes: vec![],
+                custom: CustomData::default(),
+                coordinates: vec![CoordinateData::default()],
+                parameter: ParameterData::default(),
+                status: StatusData::default(),
+                uar_info: vec![],
+                me_textures: HashMap::new(),
+                me_tex_props: vec![],
+                me_float_props: vec![],
+                me_color_props: vec![],
+                me_renderer_props: vec![],
+                me_shader_props: vec![],
+                hair_acc_custom: HashMap::new(),
+                pushup: PushupData::default(),
+                kcox_overlays: HashMap::new(),
+                ksox_overlays: HashMap::new(),
+                ksox_coord_overlays: HashMap::new(),
+                kcox_cached_paths: HashMap::new(),
+                ksox_cached_paths: HashMap::new(),
+                ksox_coord_cached_paths: HashMap::new(),
+                abm_bone_data: HashMap::new(),
+            }
+        };
+
+        // Test synthetic partial + merge apply
+        let mut src_coord_data = CoordinateData::default();
+        src_coord_data.parts = vec![ClothPart::default(); 9];
+        src_coord_data.parts[0].id = 42;
+        src_coord_data.parts[1].id = 77;
+        src_coord_data.sub_parts_id = vec![10, 20, 30];
+        src_coord_data.accessories = vec![AccessoryPart::default(); 20];
+        src_coord_data.accessories[0].acc_type = 123;
+        src_coord_data.accessories[0].id = 99;
+        src_coord_data.accessories[2].acc_type = 124;
+        src_coord_data.accessories[2].id = 55;
+
+        let src = KoikatsuCoordinate {
+            file_path: "test_coord.png".into(),
+            marker: "【KoiKatuClothes】".into(),
+            version: "0.0.0".into(),
+            product_no: 100,
+            name: "Test Outfit".into(),
+            thumb_png: vec![],
+            coordinate: src_coord_data,
+            uar_info: vec![
+                UarResolveInfo {
+                    mod_id: "mod.top".into(),
+                    slot: 42,
+                    property: "ChaFileClothes.ClothesTop".into(),
+                    category_no: 105,
+                },
+                UarResolveInfo {
+                    mod_id: "mod.acc0".into(),
+                    slot: 99,
+                    property: "accessory0.ChaFileAccessory.PartsInfo.id".into(),
+                    category_no: 123,
+                },
+            ],
+            me_textures: HashMap::from([(0, vec![1, 2, 3])]),
+            me_tex_props: vec![MatTexOverride {
+                object_type: 1,
+                coord_idx: 4,
+                slot: 0,
+                mat_name: "m".into(),
+                property: "MainTex".into(),
+                tex_id: 0,
+            }],
+            me_float_props: vec![],
+            me_color_props: vec![],
+            me_renderer_props: vec![],
+            me_shader_props: vec![],
+            hair_acc_custom: HashMap::from([(2, HairAccCustomInfo { hair_gloss: false, color_match: true })]),
+            pushup_bra: None,
+            pushup_top: Some(PushupClothConfig { enabled: true, ..Default::default() }),
+            kcox_overlays: HashMap::from([("ct_clothesTop".into(), (vec![9, 8], true))]),
+            abm_bone_data: HashMap::new(),
+        };
+
+        // Partial apply: only Top + accessory[2], merging into existing accessories
+        let mut orig_acc0 = AccessoryPart::default();
+        orig_acc0.acc_type = 122;
+        orig_acc0.id = 11;
+        card.coordinates[0].accessories = vec![AccessoryPart::default(); 20];
+        card.coordinates[0].accessories[0] = orig_acc0;
+        let prev_bot_id = card.coordinates[0].parts[1].id;
+
+        let mut sel = CostumeApplySelection::all_for(&src.coordinate);
+        sel.apply_clothes = [true, false, false, false, false, false, false, false, false];
+        sel.apply_accessories[0] = false;
+        sel.apply_accessories[2] = true;
+        sel.replace_existing_accessories = false;
+        card.apply_coordinate(0, &src, Some(&sel));
+
+        assert_eq!(card.coordinates[0].parts[0].id, 42);
+        assert_eq!(card.coordinates[0].parts[1].id, prev_bot_id, "Unchecked Bottom must remain untouched");
+        assert_eq!(card.coordinates[0].sub_parts_id, vec![10, 20, 30]);
+        assert_eq!(card.coordinates[0].accessories[0].id, 11, "Existing acc[0] must be preserved when merging");
+        assert_eq!(card.coordinates[0].accessories[1].id, 55, "Selected acc[2] should fill first free slot [1]");
+        assert!(card.uar_info.iter().any(|u| u.property == "outfit0.ChaFileClothes.ClothesTop" && u.mod_id == "mod.top"));
+        assert!(!card.uar_info.iter().any(|u| u.mod_id == "mod.acc0"));
+        assert!(card.hair_acc_custom.get(&(0, 1)).map(|h| h.color_match).unwrap_or(false));
+        assert!(card.kcox_overlays.contains_key(&(0, "ct_clothesTop".into())));
+        assert!(card.pushup.top.get(&0).map(|p| p.enabled).unwrap_or(false));
+        assert!(card.me_tex_props.iter().any(|o| o.object_type == 1 && o.coord_idx == 0 && o.slot == 0));
+
+        // Real coordinate cards in E:\koikatsu\UserData\coordinate (if present)
+        let br_coord = Path::new(r"E:\koikatsu\UserData\coordinate\BR-Chan KKP Outing.png");
+        if br_coord.exists() {
+            let meta = peek_coordinate_meta(br_coord).expect("BR-Chan coordinate meta");
+            assert_eq!(meta.name, "BR-Chan KKP Outing");
+            let loaded = load_coordinate(br_coord).expect("BR-Chan coordinate should parse");
+            assert_eq!(loaded.coordinate.parts.len(), 9);
+            assert!(!loaded.uar_info.is_empty());
+            assert!(loaded.kcox_overlays.contains_key("ct_clothesBot"));
+        }
+        let me_coord = Path::new(r"E:\koikatsu\UserData\coordinate\Female\ModPack\92219523 p4_(煙 PIXIV72308873)_.png");
+        if me_coord.exists() {
+            let loaded = load_coordinate(me_coord).expect("ModPack coordinate should parse");
+            assert!(!loaded.me_textures.is_empty());
+            assert!(!loaded.me_tex_props.is_empty());
+            assert!(!loaded.hair_acc_custom.is_empty());
+        }
+        let abm_coord = Path::new(r"E:\koikatsu\UserData\coordinate\Female\ModPack\KKCoordeF_reverseBunny1.png");
+        if abm_coord.exists() {
+            let loaded = load_coordinate(abm_coord).expect("reverseBunny1 coordinate should parse");
+            assert!(loaded.abm_bone_data.contains_key("cf_d_sk_06_00"));
+        }
+
+        let coord_root = Path::new(r"E:\koikatsu\UserData\coordinate");
+        if coord_root.exists() {
+            let mut stack = vec![coord_root.to_path_buf()];
+            let mut count = 0usize;
+            while let Some(dir) = stack.pop() {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("png")).unwrap_or(false) {
+                            let loaded = load_coordinate(&p)
+                                .unwrap_or_else(|e| panic!("Failed to parse coordinate {}: {e}", p.display()));
+                            assert_eq!(loaded.coordinate.parts.len(), 9, "9 cloth parts expected in {}", p.display());
+                            assert!(peek_coordinate_meta(&p).is_some(), "peek_coordinate_meta failed on {}", p.display());
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            assert!(count > 0);
         }
     }
 }

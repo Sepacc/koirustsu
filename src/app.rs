@@ -5,11 +5,13 @@ use crate::backend::{
     PoseFileEntry, StudioBoneEntry,
 };
 use crate::card::{
-    load_card, peek_card_meta, KoikatsuCard, BODY_SHAPE_NAMES, CLOTH_SLOT_NAMES,
+    accessory_type_name, load_card, load_coordinate, peek_card_meta, peek_coordinate_meta,
+    CostumeApplySelection, KoikatsuCard, KoikatsuCoordinate, BODY_SHAPE_NAMES, CLOTH_SLOT_NAMES,
     COORDINATE_NAMES, FACE_SHAPE_NAMES,
 };
 use crate::db::{
-    list_direct_subfolders, CardDatabase, CardEntry, CardFilterSpec, FilterState, FolderTile,
+    list_direct_subfolders, CardDatabase, CardEntry, CardFilterSpec, CatalogKind, FilterState,
+    FolderTile,
 };
 use crate::pose::{load_studio_pose, LoadedAnimation, StudioPose};
 use crate::procedural::{build_floor_disc, build_procedural_character};
@@ -24,6 +26,7 @@ use std::sync::{mpsc, Arc};
 #[derive(PartialEq, Clone, Copy)]
 enum NavTab {
     Cards,
+    Costumes,
     Face,
     Body,
     Hair,
@@ -44,6 +47,50 @@ struct CardTagEditorState {
     rel_dir: String,
     alias_input: String,
     new_tag_input: String,
+}
+
+struct AdvancedCostumeModal {
+    coord: KoikatsuCoordinate,
+    coord_path: PathBuf,
+    selection: CostumeApplySelection,
+}
+
+struct BrowserState {
+    folders: Vec<(String, PathBuf)>,
+    selected_folder: usize,
+    current_subpath: String,
+    entries: Vec<CardEntry>,
+    thumbs: HashMap<PathBuf, egui::TextureHandle>,
+    search: String,
+    show_filters: bool,
+    filter_show_folders: bool,
+    filter_show_nested: bool,
+    tag_filters: HashMap<String, FilterState>,
+    folder_filters: HashMap<String, FilterState>,
+    scan_seq: u64,
+    scanning: bool,
+    scan_rx: Option<mpsc::Receiver<(u64, Vec<CardEntry>, Vec<String>)>>,
+}
+
+impl BrowserState {
+    fn new(folders: Vec<(String, PathBuf)>) -> Self {
+        Self {
+            folders,
+            selected_folder: 0,
+            current_subpath: String::new(),
+            entries: Vec::new(),
+            thumbs: HashMap::new(),
+            search: String::new(),
+            show_filters: false,
+            filter_show_folders: true,
+            filter_show_nested: false,
+            tag_filters: HashMap::new(),
+            folder_filters: HashMap::new(),
+            scan_seq: 0,
+            scanning: false,
+            scan_rx: None,
+        }
+    }
 }
 
 pub struct KoiRustsuApp {
@@ -72,25 +119,16 @@ pub struct KoiRustsuApp {
     script_path: PathBuf,
     cache_dir: PathBuf,
 
-    // Card browser & SQLite index
+    // Card & costume browsers + SQLite index
     card_db: Option<Arc<CardDatabase>>,
-    card_folders: Vec<(String, PathBuf)>,
-    selected_folder: usize,
-    current_subpath: String,
-    cards: Vec<CardEntry>,
-    card_thumbs: HashMap<PathBuf, egui::TextureHandle>,
-    card_search: String,
-    show_card_filters: bool,
-    filter_show_folders: bool,
-    filter_show_nested_cards: bool,
-    tag_filters: HashMap<String, FilterState>,
-    folder_filters: HashMap<String, FilterState>,
+    card_browser: BrowserState,
+    costume_browser: BrowserState,
     all_known_tags: Vec<String>,
     tag_editor: Option<CardTagEditorState>,
     quick_tag_input: String,
-    card_scan_seq: u64,
-    card_scanning: bool,
-    card_scan_rx: Option<mpsc::Receiver<(u64, Vec<CardEntry>, Vec<String>)>>,
+    advanced_costumes: bool,
+    advanced_costume_modal: Option<AdvancedCostumeModal>,
+    active_costume_path: Option<String>,
 
     // Backgrounds
     bg_mode: BgMode,
@@ -213,6 +251,17 @@ impl KoiRustsuApp {
         let kk_female = PathBuf::from(r"E:\koikatsu\UserData\chara\female");
         if kk_female.exists() {
             card_folders.push(("Female".to_string(), kk_female));
+        }
+
+        let mut coord_folders = Vec::new();
+        let kk_coord = PathBuf::from(r"E:\koikatsu\UserData\coordinate");
+        if kk_coord.exists() {
+            coord_folders.push(("Coordinate".to_string(), kk_coord));
+        } else if let Some(parent) = default_abdata.parent() {
+            let candidate = parent.join("UserData").join("coordinate");
+            if candidate.exists() {
+                coord_folders.push(("Coordinate".to_string(), candidate));
+            }
         }
 
         let card_db = CardDatabase::open(cache_dir.join("cards.db")).ok().map(Arc::new);
@@ -370,23 +419,14 @@ impl KoiRustsuApp {
             script_path,
             cache_dir,
             card_db,
-            card_folders,
-            selected_folder: 0,
-            current_subpath: String::new(),
-            cards: Vec::new(),
-            card_thumbs: HashMap::new(),
-            card_search: String::new(),
-            show_card_filters: false,
-            filter_show_folders: true,
-            filter_show_nested_cards: false,
-            tag_filters: HashMap::new(),
-            folder_filters: HashMap::new(),
+            card_browser: BrowserState::new(card_folders),
+            costume_browser: BrowserState::new(coord_folders),
             all_known_tags,
             tag_editor: None,
             quick_tag_input: String::new(),
-            card_scan_seq: 0,
-            card_scanning: false,
-            card_scan_rx: None,
+            advanced_costumes: false,
+            advanced_costume_modal: None,
+            active_costume_path: None,
             bg_mode: if bg_paths.is_empty() { BgMode::Static } else { BgMode::Image },
             bg_paths,
             bg_index: 0,
@@ -447,7 +487,8 @@ impl KoiRustsuApp {
             pending_anim_seek_norm: None,
         };
 
-        app.scan_selected_folder();
+        app.scan_browser(CatalogKind::Cards);
+        app.scan_browser(CatalogKind::Coordinates);
         app.trigger_backend_extract();
         if app.abdata_dir.exists() {
             app.anim_catalog_requested = true;
@@ -534,32 +575,41 @@ impl KoiRustsuApp {
         out.sort();
     }
 
-    fn scan_selected_folder(&mut self) {
-        self.cards.clear();
-        self.card_thumbs.clear();
-        let Some((_, dir)) = self.card_folders.get(self.selected_folder) else {
-            self.card_scanning = false;
+    fn browser_mut(&mut self, kind: CatalogKind) -> &mut BrowserState {
+        match kind {
+            CatalogKind::Cards => &mut self.card_browser,
+            CatalogKind::Coordinates => &mut self.costume_browser,
+        }
+    }
+
+    fn scan_browser(&mut self, kind: CatalogKind) {
+        let db_opt = self.card_db.clone();
+        let b = self.browser_mut(kind);
+        b.entries.clear();
+        b.thumbs.clear();
+        let Some((_, dir)) = b.folders.get(b.selected_folder) else {
+            b.scanning = false;
             return;
         };
         let dir = dir.clone();
-        if let Some(db) = &self.card_db {
-            if let Ok(cached) = db.load_folder_cached(&dir) {
-                self.cards = cached;
+        b.scan_seq = b.scan_seq.wrapping_add(1);
+        let seq = b.scan_seq;
+        let (tx, rx) = mpsc::channel();
+        b.scan_rx = Some(rx);
+        b.scanning = true;
+
+        if let Some(db) = &db_opt {
+            if let Ok(cached) = db.load_kind_cached(kind, &dir) {
+                self.browser_mut(kind).entries = cached;
             }
             if let Ok(tags) = db.list_all_tags() {
                 self.all_known_tags = tags;
             }
         }
-        self.card_scan_seq = self.card_scan_seq.wrapping_add(1);
-        let seq = self.card_scan_seq;
-        let (tx, rx) = mpsc::channel();
-        self.card_scan_rx = Some(rx);
-        self.card_scanning = true;
-        let db_opt = self.card_db.clone();
 
         std::thread::spawn(move || {
             if let Some(db) = db_opt {
-                if let Ok(entries) = db.sync_and_load_folder(&dir, 5000) {
+                if let Ok(entries) = db.sync_and_load_kind(kind, &dir, 5000) {
                     let tags = db.list_all_tags().unwrap_or_default();
                     let _ = tx.send((seq, entries, tags));
                     return;
@@ -569,7 +619,13 @@ impl KoiRustsuApp {
             Self::collect_pngs_recursive(&dir, &mut paths);
             let mut out = Vec::with_capacity(paths.len().min(3000));
             for p in paths.into_iter().take(3000) {
-                if let Some(s) = peek_card_meta(&p) {
+                let meta = match kind {
+                    CatalogKind::Cards => peek_card_meta(&p).map(|s| (s.name, s.nickname, s.traits, s.thumb_png)),
+                    CatalogKind::Coordinates => {
+                        peek_coordinate_meta(&p).map(|s| (s.name, String::new(), Vec::new(), s.thumb_png))
+                    }
+                };
+                if let Some((name, nickname, traits, thumb_png)) = meta {
                     let rel_dir = p
                         .parent()
                         .and_then(|par| par.strip_prefix(&dir).ok())
@@ -591,12 +647,12 @@ impl KoiRustsuApp {
                         path: p,
                         rel_dir,
                         dir_parts,
-                        name: s.name,
+                        name,
                         alias: String::new(),
-                        nickname: s.nickname,
-                        traits: s.traits,
+                        nickname,
+                        traits,
                         user_tags: Vec::new(),
-                        thumb_png: s.thumb_png,
+                        thumb_png,
                     });
                 }
             }
@@ -604,23 +660,32 @@ impl KoiRustsuApp {
         });
     }
 
-    fn poll_card_scan(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.card_scan_rx else {
+    fn poll_one_browser_scan(
+        b: &mut BrowserState,
+        all_known_tags: &mut Vec<String>,
+        ctx: &egui::Context,
+    ) {
+        let Some(rx) = &b.scan_rx else {
             return;
         };
         if let Ok((seq, entries, tags)) = rx.try_recv() {
-            if seq == self.card_scan_seq {
-                self.cards = entries;
+            if seq == b.scan_seq {
+                b.entries = entries;
                 if !tags.is_empty() {
-                    self.all_known_tags = tags;
+                    *all_known_tags = tags;
                 }
-                self.card_scanning = false;
-                self.card_scan_rx = None;
+                b.scanning = false;
+                b.scan_rx = None;
                 ctx.request_repaint();
             }
-        } else if self.card_scanning {
+        } else if b.scanning {
             ctx.request_repaint();
         }
+    }
+
+    fn poll_browser_scans(&mut self, ctx: &egui::Context) {
+        Self::poll_one_browser_scan(&mut self.card_browser, &mut self.all_known_tags, ctx);
+        Self::poll_one_browser_scan(&mut self.costume_browser, &mut self.all_known_tags, ctx);
     }
 
     fn set_card_alias(&mut self, card_path: &Path, alias: &str) {
@@ -629,7 +694,12 @@ impl KoiRustsuApp {
             let _ = db.set_alias(card_path, &trimmed);
         }
         let key = CardDatabase::normalize_path_key(card_path);
-        for c in &mut self.cards {
+        for c in self
+            .card_browser
+            .entries
+            .iter_mut()
+            .chain(self.costume_browser.entries.iter_mut())
+        {
             if c.path_key == key {
                 c.alias = trimmed.clone();
             }
@@ -648,7 +718,12 @@ impl KoiRustsuApp {
             }
         }
         let key = CardDatabase::normalize_path_key(card_path);
-        for c in &mut self.cards {
+        for c in self
+            .card_browser
+            .entries
+            .iter_mut()
+            .chain(self.costume_browser.entries.iter_mut())
+        {
             if c.path_key == key && !c.user_tags.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
                 c.user_tags.push(clean.clone());
                 c.user_tags.sort_by_key(|t| t.to_ascii_lowercase());
@@ -664,7 +739,12 @@ impl KoiRustsuApp {
             }
         }
         let key = CardDatabase::normalize_path_key(card_path);
-        for c in &mut self.cards {
+        for c in self
+            .card_browser
+            .entries
+            .iter_mut()
+            .chain(self.costume_browser.entries.iter_mut())
+        {
             if c.path_key == key {
                 c.user_tags.retain(|t| !t.eq_ignore_ascii_case(tag));
             }
@@ -679,7 +759,12 @@ impl KoiRustsuApp {
             }
         }
         let key = CardDatabase::normalize_path_key(card_path);
-        for c in &mut self.cards {
+        for c in self
+            .card_browser
+            .entries
+            .iter_mut()
+            .chain(self.costume_browser.entries.iter_mut())
+        {
             if c.path_key == key {
                 c.user_tags.clear();
             }
@@ -705,6 +790,7 @@ impl KoiRustsuApp {
                 self.pushup_ui_is_top = c.pushup.top.get(&self.coord_idx).map(|x| x.enabled).unwrap_or(false)
                     && !c.pushup.bra.get(&self.coord_idx).map(|x| x.enabled).unwrap_or(false);
                 self.card = c;
+                self.active_costume_path = None;
                 self.mesh_dirty = true;
                 self.trigger_backend_extract();
             }
@@ -713,6 +799,70 @@ impl KoiRustsuApp {
                 self.backend_status = format!("Card Error: {e}");
             }
         }
+    }
+
+    fn open_advanced_costume_modal(&mut self, path: &Path) {
+        match load_coordinate(path) {
+            Ok(coord) => {
+                let selection = CostumeApplySelection::all_for(&coord.coordinate);
+                self.advanced_costume_modal = Some(AdvancedCostumeModal {
+                    coord,
+                    coord_path: path.to_path_buf(),
+                    selection,
+                });
+            }
+            Err(e) => {
+                crate::logger::error("coord", format!("load failed {}: {e}", path.display()));
+                self.backend_status = format!("Costume Error: {e}");
+            }
+        }
+    }
+
+    fn apply_costume_from_path(&mut self, path: &Path, selection: Option<&CostumeApplySelection>) {
+        match load_coordinate(path) {
+            Ok(coord) => self.apply_loaded_costume(&coord, selection),
+            Err(e) => {
+                crate::logger::error("coord", format!("load failed {}: {e}", path.display()));
+                self.backend_status = format!("Costume Error: {e}");
+            }
+        }
+    }
+
+    fn apply_loaded_costume(
+        &mut self,
+        coord: &KoikatsuCoordinate,
+        selection: Option<&CostumeApplySelection>,
+    ) {
+        let cidx = self.coord_idx;
+        self.card.apply_coordinate(cidx, coord, selection);
+        if let Some(sel) = selection {
+            for (slot, &apply) in sel.apply_clothes.iter().enumerate() {
+                if apply {
+                    self.clothes_state[slot] = 0;
+                }
+            }
+        } else {
+            self.clothes_state = [0; 9];
+        }
+        self.me_tex_paths = self.card.ensure_me_textures_cached(&self.cache_dir);
+        self.pushup_ui_is_top = self
+            .card
+            .pushup
+            .top
+            .get(&cidx)
+            .map(|x| x.enabled)
+            .unwrap_or(false)
+            && !self
+                .card
+                .pushup
+                .bra
+                .get(&cidx)
+                .map(|x| x.enabled)
+                .unwrap_or(false);
+        self.active_costume_path = Some(coord.file_path.clone());
+        self.db_solver.reset();
+        self.mesh_dirty = true;
+        self.trigger_backend_extract();
     }
 
     fn trigger_backend_extract(&mut self) {
@@ -1085,6 +1235,7 @@ impl KoiRustsuApp {
                     // Category Tabs with Feather Icons
                     let tabs = [
                         (NavTab::Cards, "Cards", egui::include_image!("../assets/icons/grid.svg")),
+                        (NavTab::Costumes, "Costumes", egui::include_image!("../assets/icons/image.svg")),
                         (NavTab::Face, "Face", egui::include_image!("../assets/icons/smile.svg")),
                         (NavTab::Body, "Body", egui::include_image!("../assets/icons/user.svg")),
                         (NavTab::Hair, "Hair", egui::include_image!("../assets/icons/scissors.svg")),
@@ -1228,7 +1379,8 @@ impl KoiRustsuApp {
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ctx, |ui| match self.active_tab {
-                NavTab::Cards => self.draw_cards_tab(ctx, ui),
+                NavTab::Cards => self.draw_browser_tab(CatalogKind::Cards, ctx, ui),
+                NavTab::Costumes => self.draw_browser_tab(CatalogKind::Coordinates, ctx, ui),
                 NavTab::Face => self.draw_face_tab(ui),
                 NavTab::Body => self.draw_body_tab(ui),
                 NavTab::Hair => self.draw_hair_tab(ui),
@@ -1238,301 +1390,112 @@ impl KoiRustsuApp {
             });
     }
 
-    fn draw_cards_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.add(feather_icon(
+    fn draw_browser_tab(&mut self, kind: CatalogKind, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let (title, noun, icon_src) = match kind {
+            CatalogKind::Cards => (
+                "Character Cards",
+                "cards",
                 egui::include_image!("../assets/icons/grid.svg"),
-                15.0,
-                Color32::from_rgb(255, 110, 170),
-            ));
-            ui.label(RichText::new("Character Cards").strong().size(14.5));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::image_and_text(
-                        feather_icon(
-                            egui::include_image!("../assets/icons/folder.svg"),
-                            13.0,
-                            Color32::from_rgb(200, 210, 230),
-                        ),
-                        RichText::new("Folder").size(12.0),
-                    ))
-                    .clicked()
-                {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        let label = dir
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Custom".into());
-                        self.card_folders.push((label, dir));
-                        self.selected_folder = self.card_folders.len() - 1;
-                        self.current_subpath.clear();
-                        self.folder_filters.clear();
-                        self.scan_selected_folder();
-                    }
-                }
-                if ui
-                    .add(egui::Button::image_and_text(
-                        feather_icon(
-                            egui::include_image!("../assets/icons/refresh-cw.svg"),
-                            13.0,
-                            Color32::from_rgb(200, 210, 230),
-                        ),
-                        RichText::new("Refresh").size(12.0),
-                    ))
-                    .clicked()
-                {
-                    self.scan_selected_folder();
-                }
-            });
-        });
+            ),
+            CatalogKind::Coordinates => (
+                "Costumes",
+                "costumes",
+                egui::include_image!("../assets/icons/image.svg"),
+            ),
+        };
 
-        // Root Folder chips (Female & Workspace; Male / [BetterRepack] / [Community] are browsed inside Female)
-        ui.horizontal_wrapped(|ui| {
-            let mut switch_to = None;
-            for (idx, (label, _)) in self.card_folders.iter().enumerate() {
-                let sel = idx == self.selected_folder;
-                if ui.selectable_label(sel, label).clicked() {
-                    switch_to = Some(idx);
-                }
-            }
-            if let Some(idx) = switch_to {
-                self.selected_folder = idx;
-                self.current_subpath.clear();
-                self.folder_filters.clear();
-                self.scan_selected_folder();
-            }
-        });
-
-        // Search box + Filters toggle
-        let active_pill_count = self.tag_filters.len() + self.folder_filters.len();
-        ui.horizontal(|ui| {
-            ui.add(feather_icon(
-                egui::include_image!("../assets/icons/search.svg"),
-                14.0,
-                Color32::from_rgb(150, 160, 185),
-            ));
-            let filter_btn_lbl = if active_pill_count > 0 {
-                format!("Filters ({active_pill_count})")
-            } else {
-                "Filters".to_string()
-            };
-            let reserve_w = if active_pill_count > 0 { 112.0 } else { 92.0 };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.card_search)
-                    .hint_text("Search / #tag -#no folder:dir...")
-                    .desired_width((ui.available_width() - reserve_w).max(90.0)),
-            );
-            let fbtn = egui::Button::new(
-                RichText::new(filter_btn_lbl).size(11.5).color(
-                    if self.show_card_filters || active_pill_count > 0 {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(195, 205, 225)
-                    },
-                ),
-            )
-            .fill(if active_pill_count > 0 {
-                Color32::from_rgb(200, 68, 128)
-            } else if self.show_card_filters {
-                Color32::from_rgb(52, 62, 88)
-            } else {
-                Color32::from_rgb(32, 37, 52)
-            });
-            if ui.add(fbtn).clicked() {
-                self.show_card_filters = !self.show_card_filters;
-            }
-            if ui
-                .add(egui::Button::image(feather_icon(
-                    egui::include_image!("../assets/icons/x.svg"),
-                    13.0,
-                    Color32::from_rgb(185, 195, 215),
-                )))
-                .on_hover_text("Clear search & filters")
-                .clicked()
-            {
-                self.card_search.clear();
-                self.tag_filters.clear();
-                self.folder_filters.clear();
-            }
-        });
-
-        // Collapsible Tag & Folder Filter Panel
-        if self.show_card_filters {
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(24, 28, 40))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(48, 56, 78)))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(egui::Margin::same(7))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.filter_show_folders, "Show Subfolders");
-                        ui.checkbox(&mut self.filter_show_nested_cards, "Nested Cards");
-                        if !self.tag_filters.is_empty() || !self.folder_filters.is_empty() || !self.card_search.is_empty() {
-                            if ui.small_button("Reset Filters").clicked() {
-                                self.card_search.clear();
-                                self.tag_filters.clear();
-                                self.folder_filters.clear();
-                            }
-                        }
-                    });
-                    ui.label(
-                        RichText::new("Click chip: Include (+) -> Exclude (-) -> Clear | Right-click: Exclude")
-                            .size(10.5)
-                            .color(Color32::from_rgb(140, 150, 175)),
-                    );
-
-                    // Known Tags row
-                    let mut tag_names: BTreeSet<String> = BTreeSet::new();
-                    for t in &self.all_known_tags {
-                        tag_names.insert(t.clone());
-                    }
-                    for t in self.tag_filters.keys() {
-                        tag_names.insert(t.clone());
-                    }
-                    if !tag_names.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Tags:").size(11.0).strong().color(Color32::from_rgb(185, 195, 220)));
-                            for t in tag_names {
-                                Self::filter_chip(ui, "#", &t, &mut self.tag_filters);
-                            }
-                        });
-                    }
-
-                    // Folder chips (act just like tags with Include / Exclude!)
-                    let mut folder_names: BTreeSet<String> = BTreeSet::new();
-                    for c in &self.cards {
-                        for seg in &c.dir_parts {
-                            folder_names.insert(seg.clone());
+        let mut need_scan = false;
+        {
+            let b = self.browser_mut(kind);
+            ui.horizontal(|ui| {
+                ui.add(feather_icon(
+                    icon_src,
+                    15.0,
+                    Color32::from_rgb(255, 110, 170),
+                ));
+                ui.label(RichText::new(title).strong().size(14.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::image_and_text(
+                            feather_icon(
+                                egui::include_image!("../assets/icons/folder.svg"),
+                                13.0,
+                                Color32::from_rgb(200, 210, 230),
+                            ),
+                            RichText::new("Folder").size(12.0),
+                        ))
+                        .clicked()
+                    {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            let label = dir
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Custom".into());
+                            b.folders.push((label, dir));
+                            b.selected_folder = b.folders.len() - 1;
+                            b.current_subpath.clear();
+                            b.folder_filters.clear();
+                            need_scan = true;
                         }
                     }
-                    for f in self.folder_filters.keys() {
-                        folder_names.insert(f.clone());
-                    }
-                    if !folder_names.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Folders:").size(11.0).strong().color(Color32::from_rgb(185, 195, 220)));
-                            for f in folder_names {
-                                Self::filter_chip(ui, "", &f, &mut self.folder_filters);
-                            }
-                        });
+                    if ui
+                        .add(egui::Button::image_and_text(
+                            feather_icon(
+                                egui::include_image!("../assets/icons/refresh-cw.svg"),
+                                13.0,
+                                Color32::from_rgb(200, 210, 230),
+                            ),
+                            RichText::new("Refresh").size(12.0),
+                        ))
+                        .clicked()
+                    {
+                        need_scan = true;
                     }
                 });
-        }
+            });
 
-        // Subfolder breadcrumbs when inside a nested directory
-        let root_label = self
-            .card_folders
-            .get(self.selected_folder)
-            .map(|(n, _)| n.clone())
-            .unwrap_or_else(|| "Root".to_string());
-        if !self.current_subpath.is_empty() {
-            ui.add_space(2.0);
+            if b.folders.is_empty() {
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(format!("No {noun} folder found. Click \"Folder\" above to pick one."))
+                        .size(12.0)
+                        .color(Color32::from_rgb(160, 170, 195)),
+                );
+                return;
+            }
+
+            // Root Folder chips
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Up").clicked() {
-                    if let Some(pos) = self.current_subpath.rfind('/') {
-                        self.current_subpath.truncate(pos);
-                    } else {
-                        self.current_subpath.clear();
+                let mut switch_to = None;
+                for (idx, (label, _)) in b.folders.iter().enumerate() {
+                    let sel = idx == b.selected_folder;
+                    if ui.selectable_label(sel, label).clicked() {
+                        switch_to = Some(idx);
                     }
                 }
-                if ui.selectable_label(false, &root_label).clicked() {
-                    self.current_subpath.clear();
-                }
-                let segs: Vec<String> = self
-                    .current_subpath
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect();
-                let mut acc = String::new();
-                for (i, seg) in segs.iter().enumerate() {
-                    ui.label(RichText::new("/").color(Color32::from_rgb(120, 130, 155)));
-                    if !acc.is_empty() {
-                        acc.push('/');
-                    }
-                    acc.push_str(seg);
-                    let is_last = i + 1 == segs.len();
-                    if ui.selectable_label(is_last, seg).clicked() && !is_last {
-                        self.current_subpath = acc.clone();
-                    }
+                if let Some(idx) = switch_to {
+                    b.selected_folder = idx;
+                    b.current_subpath.clear();
+                    b.folder_filters.clear();
+                    need_scan = true;
                 }
             });
         }
+        if need_scan {
+            self.scan_browser(kind);
+        }
 
-        ui.add_space(3.0);
-
-        let filter = CardFilterSpec::from_query_and_pills(&self.card_search, &self.tag_filters, &self.folder_filters);
-        let has_filter = !filter.is_empty();
-        let root_dir = self
-            .card_folders
-            .get(self.selected_folder)
-            .map(|(_, p)| p.clone())
-            .unwrap_or_default();
-
-        // Collect direct subfolders (shown FIRST when no filter is active!)
-        let direct_folders: Vec<FolderTile> = if !has_filter && self.filter_show_folders && root_dir.exists() {
-            list_direct_subfolders(&root_dir, &self.current_subpath, &self.cards, &filter.exclude_folders)
-        } else {
-            Vec::new()
+        let active_path_snap = match kind {
+            CatalogKind::Cards => self.card.file_path.clone(),
+            CatalogKind::Coordinates => self.active_costume_path.clone().unwrap_or_default(),
         };
-
-        // Collect matching cards:
-        // - When filtering/searching (`has_filter`), search recursively through nested subfolders!
-        // - Without filters, show direct cards in `current_subpath` (plus nested cards if `filter_show_nested_cards`).
-        let sub_prefix = if self.current_subpath.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", self.current_subpath)
-        };
-        let mut filtered_cards: Vec<usize> = Vec::new();
-        for (i, c) in self.cards.iter().enumerate() {
-            let in_scope = self.current_subpath.is_empty()
-                || c.rel_dir == self.current_subpath
-                || c.rel_dir.starts_with(&sub_prefix);
-            if !in_scope {
-                continue;
-            }
-            if has_filter {
-                if filter.matches_card(c) {
-                    filtered_cards.push(i);
-                }
-            } else if self.filter_show_nested_cards || c.rel_dir == self.current_subpath {
-                filtered_cards.push(i);
-            }
-        }
-
-        enum GridItem {
-            Folder(usize),
-            Card(usize),
-        }
-        let mut grid_items: Vec<GridItem> = Vec::with_capacity(direct_folders.len() + filtered_cards.len());
-        for fi in 0..direct_folders.len() {
-            grid_items.push(GridItem::Folder(fi));
-        }
-        for ci in filtered_cards.iter().copied() {
-            grid_items.push(GridItem::Card(ci));
-        }
-
-        let status_lbl = if self.card_scanning && self.cards.is_empty() {
-            "Indexing cards into SQLite...".to_string()
-        } else if direct_folders.is_empty() {
-            format!("{} cards{}", filtered_cards.len(), if self.card_scanning { " (syncing...)" } else { "" })
-        } else {
-            format!(
-                "{} folders, {} cards{}",
-                direct_folders.len(),
-                filtered_cards.len(),
-                if self.card_scanning { " (syncing...)" } else { "" }
-            )
-        };
-        ui.label(
-            RichText::new(status_lbl)
-                .size(11.5)
-                .color(Color32::from_rgb(138, 148, 170)),
-        );
+        let advanced_costumes_on = self.advanced_costumes;
+        let known_tags_snap = self.all_known_tags.clone();
 
         enum PendingAction {
-            LoadCard(PathBuf),
+            Primary(PathBuf),
+            ApplyFullCostume(PathBuf),
+            ApplyAdvancedCostume(PathBuf),
             EnterFolder(String),
             FilterFolder(String, FilterState),
             OpenTagEditor(PathBuf, String, String, String),
@@ -1544,354 +1507,616 @@ impl KoiRustsuApp {
         }
 
         let mut action: Option<PendingAction> = None;
-        let cols = 3usize;
-        let spacing = 8.0;
-        let card_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(80.0);
-        let card_h = card_w * 1.38;
-        let total_rows = grid_items.len().div_ceil(cols);
-        let known_tags_snap = self.all_known_tags.clone();
-        let current_sub_snap = self.current_subpath.clone();
+        let mut quick_tag_buf = std::mem::take(&mut self.quick_tag_input);
 
-        egui::ScrollArea::vertical().show_rows(ui, card_h, total_rows, |ui, row_range| {
-            for row_idx in row_range {
-                let start = row_idx * cols;
-                let end = (start + cols).min(grid_items.len());
-                let row = &grid_items[start..end];
-                ui.horizontal(|ui| {
-                    for item in row {
-                        match item {
-                            GridItem::Folder(fi) => {
-                                let tile = &direct_folders[*fi];
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
-                                let stroke = if resp.hovered() {
-                                    Stroke::new(1.5, Color32::from_rgb(255, 130, 185))
-                                } else {
-                                    Stroke::new(1.0, Color32::from_rgb(56, 66, 94))
-                                };
-                                ui.painter().rect(
-                                    rect,
-                                    CornerRadius::same(7),
-                                    Color32::from_rgb(28, 34, 50),
-                                    stroke,
-                                    egui::StrokeKind::Inside,
-                                );
+        {
+            let b = match kind {
+                CatalogKind::Cards => &mut self.card_browser,
+                CatalogKind::Coordinates => &mut self.costume_browser,
+            };
 
-                                // Subtle preview thumbnail in folder card if indexed
-                                if let Some(prev_path) = &tile.preview_card_path {
-                                    if !self.card_thumbs.contains_key(prev_path) {
-                                        if let Some(ce) = self.cards.iter().find(|c| &c.path == prev_path) {
-                                            if let Ok(img) = image::load_from_memory(&ce.thumb_png) {
-                                                let rgba = img.to_rgba8();
-                                                let size = [rgba.width() as usize, rgba.height() as usize];
-                                                let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-                                                let tex = ctx.load_texture(prev_path.to_string_lossy(), cimg, egui::TextureOptions::LINEAR);
-                                                self.card_thumbs.insert(prev_path.clone(), tex);
-                                            }
-                                        }
-                                    }
-                                    if let Some(tex) = self.card_thumbs.get(prev_path) {
-                                        ui.painter().image(
-                                            tex.id(),
-                                            rect.shrink(6.0),
-                                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 58),
-                                        );
-                                    }
+            // Search box + Filters toggle
+            let active_pill_count = b.tag_filters.len() + b.folder_filters.len();
+            ui.horizontal(|ui| {
+                ui.add(feather_icon(
+                    egui::include_image!("../assets/icons/search.svg"),
+                    14.0,
+                    Color32::from_rgb(150, 160, 185),
+                ));
+                let filter_btn_lbl = if active_pill_count > 0 {
+                    format!("Filters ({active_pill_count})")
+                } else {
+                    "Filters".to_string()
+                };
+                let reserve_w = if active_pill_count > 0 { 112.0 } else { 92.0 };
+                ui.add(
+                    egui::TextEdit::singleline(&mut b.search)
+                        .hint_text("Search / #tag -#no folder:dir...")
+                        .desired_width((ui.available_width() - reserve_w).max(90.0)),
+                );
+                let fbtn = egui::Button::new(
+                    RichText::new(filter_btn_lbl).size(11.5).color(
+                        if b.show_filters || active_pill_count > 0 {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(195, 205, 225)
+                        },
+                    ),
+                )
+                .fill(if active_pill_count > 0 {
+                    Color32::from_rgb(200, 68, 128)
+                } else if b.show_filters {
+                    Color32::from_rgb(52, 62, 88)
+                } else {
+                    Color32::from_rgb(32, 37, 52)
+                });
+                if ui.add(fbtn).clicked() {
+                    b.show_filters = !b.show_filters;
+                }
+                if ui
+                    .add(egui::Button::image(feather_icon(
+                        egui::include_image!("../assets/icons/x.svg"),
+                        13.0,
+                        Color32::from_rgb(185, 195, 215),
+                    )))
+                    .on_hover_text("Clear search & filters")
+                    .clicked()
+                {
+                    b.search.clear();
+                    b.tag_filters.clear();
+                    b.folder_filters.clear();
+                }
+            });
+
+            // Collapsible Tag & Folder Filter Panel
+            if b.show_filters {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(24, 28, 40))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(48, 56, 78)))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(egui::Margin::same(7))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut b.filter_show_folders, "Show Subfolders");
+                            ui.checkbox(&mut b.filter_show_nested, "Nested Items");
+                            if !b.tag_filters.is_empty() || !b.folder_filters.is_empty() || !b.search.is_empty() {
+                                if ui.small_button("Reset Filters").clicked() {
+                                    b.search.clear();
+                                    b.tag_filters.clear();
+                                    b.folder_filters.clear();
                                 }
-
-                                // Painted folder emblem
-                                let tab_r = egui::Rect::from_min_size(
-                                    egui::pos2(rect.center().x - 20.0, rect.center().y - 24.0),
-                                    Vec2::new(18.0, 7.0),
-                                );
-                                let body_r = egui::Rect::from_min_size(
-                                    egui::pos2(rect.center().x - 22.0, rect.center().y - 18.0),
-                                    Vec2::new(44.0, 30.0),
-                                );
-                                ui.painter().rect_filled(tab_r, CornerRadius::same(2), Color32::from_rgb(236, 108, 166));
-                                ui.painter().rect_filled(body_r, CornerRadius::same(4), Color32::from_rgb(255, 134, 188));
-
-                                // Count pill top-right
-                                if tile.card_count > 0 {
-                                    let cnt = format!("{}", tile.card_count);
-                                    let pr = egui::Rect::from_min_max(
-                                        egui::pos2(rect.right() - 36.0, rect.top() + 5.0),
-                                        egui::pos2(rect.right() - 5.0, rect.top() + 20.0),
-                                    );
-                                    ui.painter().rect_filled(pr, CornerRadius::same(4), Color32::from_rgba_unmultiplied(12, 16, 26, 200));
-                                    ui.painter().text(
-                                        pr.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        cnt,
-                                        egui::FontId::proportional(10.0),
-                                        Color32::from_rgb(200, 215, 245),
-                                    );
-                                }
-
-                                let scrim = egui::Rect::from_min_max(
-                                    egui::pos2(rect.left() + 2.0, rect.bottom() - 24.0),
-                                    egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
-                                );
-                                ui.painter().rect_filled(
-                                    scrim,
-                                    CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 },
-                                    Color32::from_rgba_unmultiplied(12, 16, 28, 225),
-                                );
-                                ui.painter().text(
-                                    scrim.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    &tile.name,
-                                    egui::FontId::proportional(11.0),
-                                    Color32::from_rgb(245, 232, 250),
-                                );
-
-                                if resp.clicked() {
-                                    action = Some(PendingAction::EnterFolder(tile.rel_path.clone()));
-                                }
-                                let rel_clone = tile.rel_path.clone();
-                                let fname_clone = tile.name.clone();
-                                let cnt_txt = tile.card_count;
-                                let tip = format!("Folder: {}\n{} cards inside", tile.rel_path, cnt_txt);
-                                let resp = resp.on_hover_text(tip);
-                                resp.context_menu(|ui| {
-                                    ui.label(RichText::new(format!("Folder: {fname_clone}")).strong());
-                                    ui.separator();
-                                    if ui.button("Open Folder").clicked() {
-                                        action = Some(PendingAction::EnterFolder(rel_clone.clone()));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button(format!("Filter: + Include ({fname_clone})")).clicked() {
-                                        action = Some(PendingAction::FilterFolder(fname_clone.clone(), FilterState::Include));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button(format!("Filter: - Exclude ({fname_clone})")).clicked() {
-                                        action = Some(PendingAction::FilterFolder(fname_clone.clone(), FilterState::Exclude));
-                                        ui.close_menu();
-                                    }
-                                });
                             }
-                            GridItem::Card(ci) => {
-                                let entry = &self.cards[*ci];
-                                let is_active = self.card.file_path == entry.path.to_string_lossy();
+                        });
+                        ui.label(
+                            RichText::new("Click chip: Include (+) -> Exclude (-) -> Clear | Right-click: Exclude")
+                                .size(10.5)
+                                .color(Color32::from_rgb(140, 150, 175)),
+                        );
 
-                                if !self.card_thumbs.contains_key(&entry.path) {
-                                    if let Ok(img) = image::load_from_memory(&entry.thumb_png) {
-                                        let rgba = img.to_rgba8();
-                                        let size = [rgba.width() as usize, rgba.height() as usize];
-                                        let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-                                        let tex = ctx.load_texture(
-                                            entry.path.to_string_lossy(),
-                                            cimg,
-                                            egui::TextureOptions::LINEAR,
-                                        );
-                                        self.card_thumbs.insert(entry.path.clone(), tex);
-                                    }
+                        let mut tag_names: BTreeSet<String> = BTreeSet::new();
+                        for t in &known_tags_snap {
+                            tag_names.insert(t.clone());
+                        }
+                        for t in b.tag_filters.keys() {
+                            tag_names.insert(t.clone());
+                        }
+                        if !tag_names.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Tags:").size(11.0).strong().color(Color32::from_rgb(185, 195, 220)));
+                                for t in tag_names {
+                                    Self::filter_chip(ui, "#", &t, &mut b.tag_filters);
                                 }
+                            });
+                        }
 
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
-                                let stroke = if is_active {
-                                    Stroke::new(2.0, Color32::from_rgb(255, 95, 158))
-                                } else if resp.hovered() {
-                                    Stroke::new(1.5, Color32::from_rgb(120, 175, 255))
-                                } else {
-                                    Stroke::new(1.0, Color32::from_rgb(42, 48, 66))
-                                };
-                                ui.painter().rect(
-                                    rect,
-                                    CornerRadius::same(6),
-                                    Color32::from_rgb(26, 30, 42),
-                                    stroke,
-                                    egui::StrokeKind::Inside,
-                                );
-                                if let Some(tex) = self.card_thumbs.get(&entry.path) {
-                                    let img_rect = rect.shrink(2.0);
-                                    ui.painter().image(
-                                        tex.id(),
-                                        img_rect,
-                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                        Color32::WHITE,
-                                    );
-                                }
-
-                                // Top-right tag pill badge when tagged
-                                if !entry.user_tags.is_empty() {
-                                    let badge = if entry.user_tags.len() == 1 {
-                                        format!("#{}", entry.user_tags[0])
-                                    } else {
-                                        format!("#{} +{}", entry.user_tags[0], entry.user_tags.len() - 1)
-                                    };
-                                    let badge_w = (badge.len() as f32 * 5.6 + 8.0).clamp(32.0, card_w - 8.0);
-                                    let br = egui::Rect::from_min_max(
-                                        egui::pos2(rect.right() - badge_w - 4.0, rect.top() + 4.0),
-                                        egui::pos2(rect.right() - 4.0, rect.top() + 19.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        br,
-                                        CornerRadius::same(4),
-                                        Color32::from_rgba_unmultiplied(18, 24, 38, 215),
-                                    );
-                                    ui.painter().text(
-                                        br.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        badge,
-                                        egui::FontId::proportional(9.5),
-                                        Color32::from_rgb(155, 225, 255),
-                                    );
-                                }
-
-                                // Subfolder subtle badge above name when displayed from nested subfolder
-                                let show_sub_badge = !entry.rel_dir.is_empty() && entry.rel_dir != current_sub_snap;
-                                let scrim_h = if show_sub_badge { 33.0 } else { 22.0 };
-                                let scrim = egui::Rect::from_min_max(
-                                    egui::pos2(rect.left() + 2.0, rect.bottom() - scrim_h),
-                                    egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
-                                );
-                                ui.painter().rect_filled(
-                                    scrim,
-                                    CornerRadius { nw: 0, ne: 0, sw: 5, se: 5 },
-                                    Color32::from_rgba_unmultiplied(10, 12, 18, 210),
-                                );
-                                if show_sub_badge {
-                                    ui.painter().text(
-                                        egui::pos2(scrim.center().x, scrim.top() + 7.5),
-                                        egui::Align2::CENTER_CENTER,
-                                        &entry.rel_dir,
-                                        egui::FontId::proportional(9.0),
-                                        Color32::from_rgb(160, 175, 205),
-                                    );
-                                }
-                                let name_col = if !entry.alias.is_empty() {
-                                    Color32::from_rgb(255, 216, 138)
-                                } else {
-                                    Color32::WHITE
-                                };
-                                let name_y = if show_sub_badge { scrim.bottom() - 10.5 } else { scrim.center().y };
-                                ui.painter().text(
-                                    egui::pos2(scrim.center().x, name_y),
-                                    egui::Align2::CENTER_CENTER,
-                                    entry.display_name(),
-                                    egui::FontId::proportional(11.0),
-                                    name_col,
-                                );
-
-                                if resp.clicked() {
-                                    action = Some(PendingAction::LoadCard(entry.path.clone()));
-                                }
-
-                                // Right-click context menu (Tags, Alias, Folder jump, Explorer)
-                                let p_clone = entry.path.clone();
-                                let n_clone = entry.name.clone();
-                                let a_clone = entry.alias.clone();
-                                let r_clone = entry.rel_dir.clone();
-                                let t_clone = entry.user_tags.clone();
-                                resp.context_menu(|ui| {
-                                    ui.label(RichText::new(entry.display_name()).strong());
-                                    if !a_clone.is_empty() {
-                                        ui.label(RichText::new(format!("Original: {n_clone}")).size(10.5).color(Color32::from_rgb(155, 165, 190)));
-                                    }
-                                    ui.separator();
-                                    if ui.button("Open Card").clicked() {
-                                        action = Some(PendingAction::LoadCard(p_clone.clone()));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Edit Tags & Alias...").clicked() {
-                                        action = Some(PendingAction::OpenTagEditor(
-                                            p_clone.clone(),
-                                            n_clone.clone(),
-                                            r_clone.clone(),
-                                            a_clone.clone(),
-                                        ));
-                                        ui.close_menu();
-                                    }
-                                    ui.menu_button("Quick Tags", |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.quick_tag_input)
-                                                    .hint_text("new tag...")
-                                                    .desired_width(96.0),
-                                            );
-                                            if ui.small_button("+").clicked() && !self.quick_tag_input.trim().is_empty() {
-                                                let nt = std::mem::take(&mut self.quick_tag_input);
-                                                action = Some(PendingAction::AddTag(p_clone.clone(), nt));
-                                            }
-                                        });
-                                        if !known_tags_snap.is_empty() {
-                                            ui.separator();
-                                            for kt in &known_tags_snap {
-                                                let mut has = t_clone.iter().any(|x| x.eq_ignore_ascii_case(kt));
-                                                if ui.checkbox(&mut has, format!("#{kt}")).changed() {
-                                                    if has {
-                                                        action = Some(PendingAction::AddTag(p_clone.clone(), kt.clone()));
-                                                    } else {
-                                                        action = Some(PendingAction::RemoveTag(p_clone.clone(), kt.clone()));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    });
-                                    if !r_clone.is_empty() && r_clone != current_sub_snap {
-                                        if ui.button(format!("Jump to Folder ({r_clone})")).clicked() {
-                                            action = Some(PendingAction::EnterFolder(r_clone.clone()));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.button("Reveal in Explorer").clicked() {
-                                        action = Some(PendingAction::RevealInExplorer(p_clone.clone()));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Copy File Path").clicked() {
-                                        ctx.copy_text(p_clone.to_string_lossy().into_owned());
-                                        ui.close_menu();
-                                    }
-                                    if !a_clone.is_empty() {
-                                        if ui.button("Clear Alias").clicked() {
-                                            action = Some(PendingAction::ClearAlias(p_clone.clone()));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    if !t_clone.is_empty() {
-                                        if ui.button("Clear All Tags").clicked() {
-                                            action = Some(PendingAction::ClearTags(p_clone.clone()));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-
-                                let mut tip = entry.display_name().to_string();
-                                if !entry.alias.is_empty() {
-                                    tip.push_str(&format!("\nName: {}", entry.name));
-                                }
-                                if !entry.rel_dir.is_empty() {
-                                    tip.push_str(&format!("\nFolder: {}", entry.rel_dir));
-                                }
-                                if !entry.user_tags.is_empty() {
-                                    let ts: Vec<String> = entry.user_tags.iter().map(|t| format!("#{t}")).collect();
-                                    tip.push_str(&format!("\nTags: {}", ts.join(" ")));
-                                }
-                                if !entry.traits.is_empty() {
-                                    tip.push_str(&format!("\nTraits: {}", entry.traits.join(", ")));
-                                }
-                                tip.push_str(&format!("\n{}", entry.path.display()));
-                                resp.on_hover_text(tip);
+                        let mut folder_names: BTreeSet<String> = BTreeSet::new();
+                        for c in &b.entries {
+                            for seg in &c.dir_parts {
+                                folder_names.insert(seg.clone());
                             }
+                        }
+                        for f in b.folder_filters.keys() {
+                            folder_names.insert(f.clone());
+                        }
+                        if !folder_names.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Folders:").size(11.0).strong().color(Color32::from_rgb(185, 195, 220)));
+                                for f in folder_names {
+                                    Self::filter_chip(ui, "", &f, &mut b.folder_filters);
+                                }
+                            });
+                        }
+                    });
+            }
+
+            // Subfolder breadcrumbs when inside a nested directory
+            let root_label = b
+                .folders
+                .get(b.selected_folder)
+                .map(|(n, _)| n.clone())
+                .unwrap_or_else(|| "Root".to_string());
+            if !b.current_subpath.is_empty() {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Up").clicked() {
+                        if let Some(pos) = b.current_subpath.rfind('/') {
+                            b.current_subpath.truncate(pos);
+                        } else {
+                            b.current_subpath.clear();
+                        }
+                    }
+                    if ui.selectable_label(false, &root_label).clicked() {
+                        b.current_subpath.clear();
+                    }
+                    let segs: Vec<String> = b
+                        .current_subpath
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .collect();
+                    let mut acc = String::new();
+                    for (i, seg) in segs.iter().enumerate() {
+                        ui.label(RichText::new("/").color(Color32::from_rgb(120, 130, 155)));
+                        if !acc.is_empty() {
+                            acc.push('/');
+                        }
+                        acc.push_str(seg);
+                        let is_last = i + 1 == segs.len();
+                        if ui.selectable_label(is_last, seg).clicked() && !is_last {
+                            b.current_subpath = acc.clone();
                         }
                     }
                 });
             }
-        });
+
+            ui.add_space(3.0);
+
+            let filter = CardFilterSpec::from_query_and_pills(&b.search, &b.tag_filters, &b.folder_filters);
+            let has_filter = !filter.is_empty();
+            let root_dir = b
+                .folders
+                .get(b.selected_folder)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default();
+
+            let direct_folders: Vec<FolderTile> = if !has_filter && b.filter_show_folders && root_dir.exists() {
+                list_direct_subfolders(&root_dir, &b.current_subpath, &b.entries, &filter.exclude_folders)
+            } else {
+                Vec::new()
+            };
+
+            let sub_prefix = if b.current_subpath.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", b.current_subpath)
+            };
+            let mut filtered_items: Vec<usize> = Vec::new();
+            for (i, c) in b.entries.iter().enumerate() {
+                let in_scope = b.current_subpath.is_empty()
+                    || c.rel_dir == b.current_subpath
+                    || c.rel_dir.starts_with(&sub_prefix);
+                if !in_scope {
+                    continue;
+                }
+                if has_filter {
+                    if filter.matches_card(c) {
+                        filtered_items.push(i);
+                    }
+                } else if b.filter_show_nested || c.rel_dir == b.current_subpath {
+                    filtered_items.push(i);
+                }
+            }
+
+            enum GridItem {
+                Folder(usize),
+                Entry(usize),
+            }
+            let mut grid_items: Vec<GridItem> = Vec::with_capacity(direct_folders.len() + filtered_items.len());
+            for fi in 0..direct_folders.len() {
+                grid_items.push(GridItem::Folder(fi));
+            }
+            for ci in filtered_items.iter().copied() {
+                grid_items.push(GridItem::Entry(ci));
+            }
+
+            let status_lbl = if b.scanning && b.entries.is_empty() {
+                format!("Indexing {noun} into SQLite...")
+            } else if direct_folders.is_empty() {
+                format!("{} {noun}{}", filtered_items.len(), if b.scanning { " (syncing...)" } else { "" })
+            } else {
+                format!(
+                    "{} folders, {} {noun}{}",
+                    direct_folders.len(),
+                    filtered_items.len(),
+                    if b.scanning { " (syncing...)" } else { "" }
+                )
+            };
+            ui.label(
+                RichText::new(status_lbl)
+                    .size(11.5)
+                    .color(Color32::from_rgb(138, 148, 170)),
+            );
+
+            let cols = 3usize;
+            let spacing = 8.0;
+            let card_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(80.0);
+            let card_h = card_w * 1.38;
+            let total_rows = grid_items.len().div_ceil(cols);
+            let current_sub_snap = b.current_subpath.clone();
+
+            egui::ScrollArea::vertical()
+                .id_salt(match kind {
+                    CatalogKind::Cards => "cards_grid_scroll",
+                    CatalogKind::Coordinates => "costumes_grid_scroll",
+                })
+                .show_rows(ui, card_h, total_rows, |ui, row_range| {
+                    for row_idx in row_range {
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(grid_items.len());
+                        let row = &grid_items[start..end];
+                        ui.horizontal(|ui| {
+                            for item in row {
+                                match item {
+                                    GridItem::Folder(fi) => {
+                                        let tile = &direct_folders[*fi];
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
+                                        let stroke = if resp.hovered() {
+                                            Stroke::new(1.5, Color32::from_rgb(255, 130, 185))
+                                        } else {
+                                            Stroke::new(1.0, Color32::from_rgb(56, 66, 94))
+                                        };
+                                        ui.painter().rect(
+                                            rect,
+                                            CornerRadius::same(7),
+                                            Color32::from_rgb(28, 34, 50),
+                                            stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
+
+                                        if let Some(prev_path) = &tile.preview_card_path {
+                                            if !b.thumbs.contains_key(prev_path) {
+                                                if let Some(ce) = b.entries.iter().find(|c| &c.path == prev_path) {
+                                                    if let Ok(img) = image::load_from_memory(&ce.thumb_png) {
+                                                        let rgba = img.to_rgba8();
+                                                        let size = [rgba.width() as usize, rgba.height() as usize];
+                                                        let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                                                        let tex = ctx.load_texture(prev_path.to_string_lossy(), cimg, egui::TextureOptions::LINEAR);
+                                                        b.thumbs.insert(prev_path.clone(), tex);
+                                                    }
+                                                }
+                                            }
+                                            if let Some(tex) = b.thumbs.get(prev_path) {
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    rect.shrink(6.0),
+                                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, 58),
+                                                );
+                                            }
+                                        }
+
+                                        let tab_r = egui::Rect::from_min_size(
+                                            egui::pos2(rect.center().x - 20.0, rect.center().y - 24.0),
+                                            Vec2::new(18.0, 7.0),
+                                        );
+                                        let body_r = egui::Rect::from_min_size(
+                                            egui::pos2(rect.center().x - 22.0, rect.center().y - 18.0),
+                                            Vec2::new(44.0, 30.0),
+                                        );
+                                        ui.painter().rect_filled(tab_r, CornerRadius::same(2), Color32::from_rgb(236, 108, 166));
+                                        ui.painter().rect_filled(body_r, CornerRadius::same(4), Color32::from_rgb(255, 134, 188));
+
+                                        if tile.card_count > 0 {
+                                            let cnt = format!("{}", tile.card_count);
+                                            let pr = egui::Rect::from_min_max(
+                                                egui::pos2(rect.right() - 36.0, rect.top() + 5.0),
+                                                egui::pos2(rect.right() - 5.0, rect.top() + 20.0),
+                                            );
+                                            ui.painter().rect_filled(pr, CornerRadius::same(4), Color32::from_rgba_unmultiplied(12, 16, 26, 200));
+                                            ui.painter().text(
+                                                pr.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                cnt,
+                                                egui::FontId::proportional(10.0),
+                                                Color32::from_rgb(200, 215, 245),
+                                            );
+                                        }
+
+                                        let scrim = egui::Rect::from_min_max(
+                                            egui::pos2(rect.left() + 2.0, rect.bottom() - 24.0),
+                                            egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            scrim,
+                                            CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 },
+                                            Color32::from_rgba_unmultiplied(12, 16, 28, 225),
+                                        );
+                                        ui.painter().text(
+                                            scrim.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            &tile.name,
+                                            egui::FontId::proportional(11.0),
+                                            Color32::from_rgb(245, 232, 250),
+                                        );
+
+                                        if resp.clicked() {
+                                            action = Some(PendingAction::EnterFolder(tile.rel_path.clone()));
+                                        }
+                                        let rel_clone = tile.rel_path.clone();
+                                        let fname_clone = tile.name.clone();
+                                        let cnt_txt = tile.card_count;
+                                        let tip = format!("Folder: {}\n{} {noun} inside", tile.rel_path, cnt_txt);
+                                        let resp = resp.on_hover_text(tip);
+                                        resp.context_menu(|ui| {
+                                            ui.label(RichText::new(format!("Folder: {fname_clone}")).strong());
+                                            ui.separator();
+                                            if ui.button("Open Folder").clicked() {
+                                                action = Some(PendingAction::EnterFolder(rel_clone.clone()));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button(format!("Filter: + Include ({fname_clone})")).clicked() {
+                                                action = Some(PendingAction::FilterFolder(fname_clone.clone(), FilterState::Include));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button(format!("Filter: - Exclude ({fname_clone})")).clicked() {
+                                                action = Some(PendingAction::FilterFolder(fname_clone.clone(), FilterState::Exclude));
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+                                    GridItem::Entry(ci) => {
+                                        let entry = &b.entries[*ci];
+                                        let is_active = !active_path_snap.is_empty()
+                                            && active_path_snap == entry.path.to_string_lossy();
+
+                                        if !b.thumbs.contains_key(&entry.path) {
+                                            if let Ok(img) = image::load_from_memory(&entry.thumb_png) {
+                                                let rgba = img.to_rgba8();
+                                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                                let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                                                let tex = ctx.load_texture(
+                                                    entry.path.to_string_lossy(),
+                                                    cimg,
+                                                    egui::TextureOptions::LINEAR,
+                                                );
+                                                b.thumbs.insert(entry.path.clone(), tex);
+                                            }
+                                        }
+
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
+                                        let stroke = if is_active {
+                                            Stroke::new(2.0, Color32::from_rgb(255, 95, 158))
+                                        } else if resp.hovered() {
+                                            Stroke::new(1.5, Color32::from_rgb(120, 175, 255))
+                                        } else {
+                                            Stroke::new(1.0, Color32::from_rgb(42, 48, 66))
+                                        };
+                                        ui.painter().rect(
+                                            rect,
+                                            CornerRadius::same(6),
+                                            Color32::from_rgb(26, 30, 42),
+                                            stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if let Some(tex) = b.thumbs.get(&entry.path) {
+                                            let img_rect = rect.shrink(2.0);
+                                            ui.painter().image(
+                                                tex.id(),
+                                                img_rect,
+                                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                        }
+
+                                        if !entry.user_tags.is_empty() {
+                                            let badge = if entry.user_tags.len() == 1 {
+                                                format!("#{}", entry.user_tags[0])
+                                            } else {
+                                                format!("#{} +{}", entry.user_tags[0], entry.user_tags.len() - 1)
+                                            };
+                                            let badge_w = (badge.len() as f32 * 5.6 + 8.0).clamp(32.0, card_w - 8.0);
+                                            let br = egui::Rect::from_min_max(
+                                                egui::pos2(rect.right() - badge_w - 4.0, rect.top() + 4.0),
+                                                egui::pos2(rect.right() - 4.0, rect.top() + 19.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                br,
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(18, 24, 38, 215),
+                                            );
+                                            ui.painter().text(
+                                                br.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                badge,
+                                                egui::FontId::proportional(9.5),
+                                                Color32::from_rgb(155, 225, 255),
+                                            );
+                                        }
+
+                                        let show_sub_badge = !entry.rel_dir.is_empty() && entry.rel_dir != current_sub_snap;
+                                        let scrim_h = if show_sub_badge { 33.0 } else { 22.0 };
+                                        let scrim = egui::Rect::from_min_max(
+                                            egui::pos2(rect.left() + 2.0, rect.bottom() - scrim_h),
+                                            egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            scrim,
+                                            CornerRadius { nw: 0, ne: 0, sw: 5, se: 5 },
+                                            Color32::from_rgba_unmultiplied(10, 12, 18, 210),
+                                        );
+                                        if show_sub_badge {
+                                            ui.painter().text(
+                                                egui::pos2(scrim.center().x, scrim.top() + 7.5),
+                                                egui::Align2::CENTER_CENTER,
+                                                &entry.rel_dir,
+                                                egui::FontId::proportional(9.0),
+                                                Color32::from_rgb(160, 175, 205),
+                                            );
+                                        }
+                                        let name_col = if !entry.alias.is_empty() {
+                                            Color32::from_rgb(255, 216, 138)
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        let name_y = if show_sub_badge { scrim.bottom() - 10.5 } else { scrim.center().y };
+                                        ui.painter().text(
+                                            egui::pos2(scrim.center().x, name_y),
+                                            egui::Align2::CENTER_CENTER,
+                                            entry.display_name(),
+                                            egui::FontId::proportional(11.0),
+                                            name_col,
+                                        );
+
+                                        if resp.clicked() {
+                                            action = Some(PendingAction::Primary(entry.path.clone()));
+                                        }
+
+                                        let p_clone = entry.path.clone();
+                                        let n_clone = entry.name.clone();
+                                        let a_clone = entry.alias.clone();
+                                        let r_clone = entry.rel_dir.clone();
+                                        let t_clone = entry.user_tags.clone();
+                                        resp.context_menu(|ui| {
+                                            ui.label(RichText::new(entry.display_name()).strong());
+                                            if !a_clone.is_empty() {
+                                                ui.label(RichText::new(format!("Original: {n_clone}")).size(10.5).color(Color32::from_rgb(155, 165, 190)));
+                                            }
+                                            ui.separator();
+                                            match kind {
+                                                CatalogKind::Cards => {
+                                                    if ui.button("Open Card").clicked() {
+                                                        action = Some(PendingAction::Primary(p_clone.clone()));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                                CatalogKind::Coordinates => {
+                                                    if ui.button("Apply Costume").clicked() {
+                                                        action = Some(PendingAction::ApplyFullCostume(p_clone.clone()));
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("Apply (Choose Parts)...").clicked() {
+                                                        action = Some(PendingAction::ApplyAdvancedCostume(p_clone.clone()));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            }
+                                            if ui.button("Edit Tags & Alias...").clicked() {
+                                                action = Some(PendingAction::OpenTagEditor(
+                                                    p_clone.clone(),
+                                                    n_clone.clone(),
+                                                    r_clone.clone(),
+                                                    a_clone.clone(),
+                                                ));
+                                                ui.close_menu();
+                                            }
+                                            ui.menu_button("Quick Tags", |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut quick_tag_buf)
+                                                            .hint_text("new tag...")
+                                                            .desired_width(96.0),
+                                                    );
+                                                    if ui.small_button("+").clicked() && !quick_tag_buf.trim().is_empty() {
+                                                        let nt = std::mem::take(&mut quick_tag_buf);
+                                                        action = Some(PendingAction::AddTag(p_clone.clone(), nt));
+                                                    }
+                                                });
+                                                if !known_tags_snap.is_empty() {
+                                                    ui.separator();
+                                                    for kt in &known_tags_snap {
+                                                        let mut has = t_clone.iter().any(|x| x.eq_ignore_ascii_case(kt));
+                                                        if ui.checkbox(&mut has, format!("#{kt}")).changed() {
+                                                            if has {
+                                                                action = Some(PendingAction::AddTag(p_clone.clone(), kt.clone()));
+                                                            } else {
+                                                                action = Some(PendingAction::RemoveTag(p_clone.clone(), kt.clone()));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            if !r_clone.is_empty() && r_clone != current_sub_snap {
+                                                if ui.button(format!("Jump to Folder ({r_clone})")).clicked() {
+                                                    action = Some(PendingAction::EnterFolder(r_clone.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            ui.separator();
+                                            if ui.button("Reveal in Explorer").clicked() {
+                                                action = Some(PendingAction::RevealInExplorer(p_clone.clone()));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Copy File Path").clicked() {
+                                                ctx.copy_text(p_clone.to_string_lossy().into_owned());
+                                                ui.close_menu();
+                                            }
+                                            if !a_clone.is_empty() {
+                                                if ui.button("Clear Alias").clicked() {
+                                                    action = Some(PendingAction::ClearAlias(p_clone.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            if !t_clone.is_empty() {
+                                                if ui.button("Clear All Tags").clicked() {
+                                                    action = Some(PendingAction::ClearTags(p_clone.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+
+                                        let mut tip = entry.display_name().to_string();
+                                        if !entry.alias.is_empty() {
+                                            tip.push_str(&format!("\nName: {}", entry.name));
+                                        }
+                                        if !entry.rel_dir.is_empty() {
+                                            tip.push_str(&format!("\nFolder: {}", entry.rel_dir));
+                                        }
+                                        if !entry.user_tags.is_empty() {
+                                            let ts: Vec<String> = entry.user_tags.iter().map(|t| format!("#{t}")).collect();
+                                            tip.push_str(&format!("\nTags: {}", ts.join(" ")));
+                                        }
+                                        if !entry.traits.is_empty() {
+                                            tip.push_str(&format!("\nTraits: {}", entry.traits.join(", ")));
+                                        }
+                                        if kind == CatalogKind::Coordinates && advanced_costumes_on {
+                                            tip.push_str("\nClick to choose costume parts (Advanced)");
+                                        }
+                                        tip.push_str(&format!("\n{}", entry.path.display()));
+                                        resp.on_hover_text(tip);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+        }
+
+        self.quick_tag_input = quick_tag_buf;
 
         if let Some(act) = action {
             match act {
-                PendingAction::LoadCard(p) => self.load_card_from_path(&p),
+                PendingAction::Primary(p) => match kind {
+                    CatalogKind::Cards => self.load_card_from_path(&p),
+                    CatalogKind::Coordinates => {
+                        if self.advanced_costumes {
+                            self.open_advanced_costume_modal(&p);
+                        } else {
+                            self.apply_costume_from_path(&p, None);
+                        }
+                    }
+                },
+                PendingAction::ApplyFullCostume(p) => self.apply_costume_from_path(&p, None),
+                PendingAction::ApplyAdvancedCostume(p) => self.open_advanced_costume_modal(&p),
                 PendingAction::EnterFolder(rel) => {
-                    self.current_subpath = rel;
-                    self.card_search.clear();
-                    self.folder_filters.clear();
+                    let b = self.browser_mut(kind);
+                    b.current_subpath = rel;
+                    b.search.clear();
+                    b.folder_filters.clear();
                 }
                 PendingAction::FilterFolder(name, st) => {
-                    self.folder_filters.insert(name, st);
-                    self.show_card_filters = true;
+                    let b = self.browser_mut(kind);
+                    b.folder_filters.insert(name, st);
+                    b.show_filters = true;
                 }
                 PendingAction::OpenTagEditor(card_path, card_name, rel_dir, alias_input) => {
                     self.tag_editor = Some(CardTagEditorState {
@@ -1982,8 +2207,10 @@ impl KoiRustsuApp {
         let mut keep_open = true;
         let pkey = CardDatabase::normalize_path_key(&ed.card_path);
         let current_tags = self
-            .cards
+            .card_browser
+            .entries
             .iter()
+            .chain(self.costume_browser.entries.iter())
             .find(|c| c.path_key == pkey)
             .map(|c| c.user_tags.clone())
             .unwrap_or_default();
@@ -1996,7 +2223,12 @@ impl KoiRustsuApp {
             .default_width(340.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(tex) = self.card_thumbs.get(&ed.card_path) {
+                    let thumb = self
+                        .card_browser
+                        .thumbs
+                        .get(&ed.card_path)
+                        .or_else(|| self.costume_browser.thumbs.get(&ed.card_path));
+                    if let Some(tex) = thumb {
                         ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(58.0, 80.0)));
                     }
                     ui.vertical(|ui| {
@@ -2104,6 +2336,241 @@ impl KoiRustsuApp {
 
         if keep_open {
             self.tag_editor = Some(ed);
+        }
+    }
+
+    fn draw_advanced_costume_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.advanced_costume_modal.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut apply_now = false;
+        let mut cancelled = false;
+        let target_coord_name = COORDINATE_NAMES
+            .get(self.coord_idx)
+            .copied()
+            .unwrap_or("Outfit");
+        let thumb_tex = self.costume_browser.thumbs.get(&modal.coord_path).cloned();
+
+        egui::Window::new("Apply Costume Parts")
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &thumb_tex {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(58.0, 80.0)));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&modal.coord.name).strong().size(14.5));
+                        ui.label(
+                            RichText::new(format!("Target slot: {target_coord_name}"))
+                                .size(11.5)
+                                .color(Color32::from_rgb(255, 130, 185)),
+                        );
+                        ui.label(
+                            RichText::new(
+                                modal
+                                    .coord_path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                            )
+                            .size(11.0)
+                            .color(Color32::from_rgb(135, 145, 170)),
+                        );
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("All").clicked() {
+                        modal.selection = CostumeApplySelection::all_for(&modal.coord.coordinate);
+                    }
+                    if ui.small_button("None").clicked() {
+                        modal.selection.apply_clothes = [false; 9];
+                        modal.selection.apply_accessories.fill(false);
+                        modal.selection.replace_existing_accessories = false;
+                    }
+                    if ui.small_button("Clothes Only").clicked() {
+                        modal.selection.apply_clothes = [true; 9];
+                        modal.selection.apply_accessories.fill(false);
+                        modal.selection.replace_existing_accessories = false;
+                    }
+                    if ui.small_button("Accessories Only").clicked() {
+                        modal.selection.apply_clothes = [false; 9];
+                        for (i, a) in modal.coord.coordinate.accessories.iter().enumerate() {
+                            if let Some(b) = modal.selection.apply_accessories.get_mut(i) {
+                                *b = a.acc_type > 120;
+                            }
+                        }
+                        modal.selection.replace_existing_accessories = false;
+                    }
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("adv_costume_scroll")
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Clothes")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(255, 130, 185)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let all_clothes = modal.selection.apply_clothes.iter().all(|&x| x);
+                                if ui
+                                    .small_button(if all_clothes { "Uncheck All" } else { "Check All" })
+                                    .clicked()
+                                {
+                                    modal.selection.apply_clothes = [!all_clothes; 9];
+                                }
+                            });
+                        });
+
+                        for slot in 0..9 {
+                            let slot_name = CLOTH_SLOT_NAMES.get(slot).copied().unwrap_or("Part");
+                            let part_id = modal
+                                .coord
+                                .coordinate
+                                .parts
+                                .get(slot)
+                                .map(|p| p.id)
+                                .unwrap_or(0);
+                            let has_sub = slot == 0
+                                && modal.coord.coordinate.sub_parts_id.iter().any(|&x| x > 0);
+                            let has_uar = !modal.coord.uar_info.is_empty()
+                                && modal.coord.uar_info.iter().any(|u| {
+                                    let p = &u.property;
+                                    match slot {
+                                        0 => p.contains("ClothesTop") || p.contains("Sub"),
+                                        1 => p.contains("ClothesBot"),
+                                        2 => p.contains("ClothesBra"),
+                                        3 => p.contains("ClothesShorts"),
+                                        4 => p.contains("ClothesGloves"),
+                                        5 => p.contains("ClothesPant"),
+                                        6 => p.contains("ClothesSocks"),
+                                        7 => p.contains("ClothesShoesInner"),
+                                        8 => p.contains("ClothesShoesOuter"),
+                                        _ => false,
+                                    }
+                                });
+                            let is_empty = part_id <= 0 && !has_sub && !has_uar;
+                            let detail = if is_empty {
+                                "(Empty)".to_string()
+                            } else if has_sub {
+                                format!("(ID {part_id} + Sub)")
+                            } else {
+                                format!("(ID {part_id})")
+                            };
+                            let col = if is_empty {
+                                Color32::from_rgb(130, 140, 165)
+                            } else {
+                                Color32::from_rgb(225, 232, 248)
+                            };
+                            ui.checkbox(
+                                &mut modal.selection.apply_clothes[slot],
+                                RichText::new(format!("{slot_name}  {detail}")).color(col),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+
+                        let active_acc: Vec<(usize, &crate::card::AccessoryPart)> = modal
+                            .coord
+                            .coordinate
+                            .accessories
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, a)| a.acc_type > 120)
+                            .collect();
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Accessories ({})", active_acc.len()))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(140, 210, 255)),
+                            );
+                            if !active_acc.is_empty() {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let all_acc = active_acc.iter().all(|(i, _)| {
+                                        modal.selection.apply_accessories.get(*i).copied().unwrap_or(false)
+                                    });
+                                    if ui
+                                        .small_button(if all_acc { "Uncheck All" } else { "Check All" })
+                                        .clicked()
+                                    {
+                                        for (i, _) in &active_acc {
+                                            if let Some(b) = modal.selection.apply_accessories.get_mut(*i) {
+                                                *b = !all_acc;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.checkbox(
+                            &mut modal.selection.replace_existing_accessories,
+                            "Replace existing accessories",
+                        )
+                        .on_hover_text(
+                            "Checked: clear current character accessories before applying selected ones.\nUnchecked: keep existing accessories and add selected ones into free slots.",
+                        );
+
+                        if active_acc.is_empty() {
+                            ui.label(
+                                RichText::new("No accessories in this costume.")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(135, 145, 170)),
+                            );
+                        } else {
+                            for (slot, ap) in active_acc {
+                                if let Some(checked) = modal.selection.apply_accessories.get_mut(slot) {
+                                    let tname = accessory_type_name(ap.acc_type);
+                                    let parent_hint = if ap.parent_key.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" • {}", ap.parent_key)
+                                    };
+                                    ui.checkbox(
+                                        checked,
+                                        format!("Slot {}: [{}] ID {}{}", slot + 1, tname, ap.id, parent_hint),
+                                    );
+                                }
+                            }
+                        }
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let any_selected = modal.selection.apply_clothes.iter().any(|&x| x)
+                        || modal.selection.apply_accessories.iter().any(|&x| x)
+                        || modal.selection.replace_existing_accessories;
+                    let apply_btn = egui::Button::new(
+                        RichText::new("Apply Selected").strong().color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(220, 72, 136));
+                    if ui.add_enabled(any_selected, apply_btn).clicked() {
+                        apply_now = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if apply_now {
+            self.apply_loaded_costume(&modal.coord, Some(&modal.selection));
+        } else if keep_open && !cancelled {
+            self.advanced_costume_modal = Some(modal);
         }
     }
 
@@ -2499,6 +2966,20 @@ impl KoiRustsuApp {
             if ui.button("Browse abdata...").clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.abdata_dir = dir;
+                    if let Some(parent) = self.abdata_dir.parent() {
+                        let coord_dir = parent.join("UserData").join("coordinate");
+                        if coord_dir.exists()
+                            && !self
+                                .costume_browser
+                                .folders
+                                .iter()
+                                .any(|(_, p)| CardDatabase::normalize_path_key(p) == CardDatabase::normalize_path_key(&coord_dir))
+                        {
+                            self.costume_browser.folders.push(("Coordinate".to_string(), coord_dir));
+                            self.costume_browser.selected_folder = self.costume_browser.folders.len() - 1;
+                            self.scan_browser(CatalogKind::Coordinates);
+                        }
+                    }
                     self.backend = BackendWorker::spawn(
                         self.python_exe.clone(),
                         self.script_path.clone(),
@@ -2531,6 +3012,9 @@ impl KoiRustsuApp {
             &mut self.reset_outfit_on_card_switch,
             "Reset to 1st Outfit on Card Switch",
         );
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.advanced_costumes, "Advanced costumes")
+            .on_hover_text("Ask which clothes and accessories to apply when clicking a costume card");
         ui.add_space(4.0);
         if ui
             .checkbox(&mut self.enable_breast_physics, "Enable Breast Physics")
@@ -3602,7 +4086,7 @@ impl eframe::App for KoiRustsuApp {
         }
 
         self.poll_backend(ctx);
-        self.poll_card_scan(ctx);
+        self.poll_browser_scans(ctx);
 
         let t = self.start_time.elapsed().as_secs_f32();
         let anim_dt = if self.last_anim_step_t > 0.0 {
@@ -3644,6 +4128,7 @@ impl eframe::App for KoiRustsuApp {
         self.draw_left_panel(ctx);
         self.draw_right_panel(ctx);
         self.draw_tag_editor_modal(ctx);
+        self.draw_advanced_costume_modal(ctx);
         self.draw_console(ctx, t);
 
         if let Some(rs) = frame.wgpu_render_state() {
