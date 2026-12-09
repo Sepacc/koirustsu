@@ -35,10 +35,12 @@ _MOD_CATALOG_CACHE: Optional[Dict[str, Any]] = None
 _MODS_DIR_MTIME_NS: Optional[int] = None
 _PART_RESULT_CACHE: Dict[Tuple[str, int], Dict[str, Any]] = {}
 _TEX_ITEM_CACHE: Dict[Tuple[int, int, str, str], Optional[str]] = {}
+_CACHE_LOCK = threading.Lock()
 _ZIP_NAMELIST_CACHE: Dict[str, set] = {}
 _ZIP_LOCK = threading.Lock()
-_ENV_CACHE: Dict[Tuple[str, str], Any] = {}
-_ENV_LOCK = threading.Lock()
+# Per-thread UnityPy environments because UnityPy's EndianBinaryReader cursor is not thread-safe.
+_THREAD_ENV_LOCAL = threading.local()
+VANILLA_HIDE_SHORTS_BOT_IDS = {1, 2, 3, 9, 16, 22, 25, 28, 29, 30, 32, 34, 35}
 
 
 def read_textasset_bytes(obj) -> bytes:
@@ -247,8 +249,15 @@ def find_texture_in_env(env, tex_name: str, tex_dir: Path) -> Optional[str]:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             img = pick.image
             if img is not None:
-                img.save(str(out_path))
-                return str(out_path)
+                tmp_path = out_path.with_name(f"{out_path.stem}.{threading.get_ident()}.tmp.png")
+                img.save(str(tmp_path))
+                try:
+                    os.replace(str(tmp_path), str(out_path))
+                except OSError:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                if out_path.exists():
+                    return str(out_path)
         except Exception:
             pass
     return None
@@ -722,7 +731,7 @@ def extract_gameobject_meshes(
                 except Exception:
                     m_obj = None
 
-            is_lod_low = go.m_Name.lower().endswith("_low")
+            is_lod_low = go.m_Name.lower().endswith("_low") and "eyeline" not in go.m_Name.lower()
             skip = is_lod_low or (allowed_names is not None and go.m_Name not in allowed_names)
             if m_obj is not None and not skip:
                 bone_names: List[str] = []
@@ -807,7 +816,7 @@ def ensure_base_female(abdata: Path, cache_dir: Path) -> Dict[str, Any]:
         try:
             with open(meta_path, "r", encoding="utf-8") as f:
                 head = f.read(64)
-            if '"version": 10' in head:
+            if '"version": 11' in head:
                 _BASE_FEMALE_CACHE = {"meta": str(meta_path), "bin": str(bin_path)}
                 return _BASE_FEMALE_CACHE
         except Exception:
@@ -923,7 +932,7 @@ def ensure_base_female(abdata: Path, cache_dir: Path) -> Dict[str, Any]:
     dynamic_bones = body_dbs + bb_dbs + head_dbs
 
     meta = {
-        "version": 10,
+        "version": 11,
         "bones": bones,
         "head_bones": head_bones,
         "colliders": colliders,
@@ -1089,14 +1098,21 @@ def iter_candidate_bundles(
     mm_arg = [str(mm_base)] if (mm_base is not None and mm_base.exists()) else []
     seen_zips = set()
 
+    def _thread_env_cache() -> Dict[Tuple[str, str], Any]:
+        cache = getattr(_THREAD_ENV_LOCAL, "env_cache", None)
+        if cache is None:
+            cache = {}
+            _THREAD_ENV_LOCAL.env_cache = cache
+        return cache
+
     def load_zip(zpath: str):
         if zpath in seen_zips or not os.path.exists(zpath):
             return None
         seen_zips.add(zpath)
         ckey = (zpath, norm)
-        with _ENV_LOCK:
-            if ckey in _ENV_CACHE:
-                return _ENV_CACHE[ckey]
+        env_cache = _thread_env_cache()
+        if ckey in env_cache:
+            return env_cache[ckey]
         try:
             with _ZIP_LOCK:
                 nset = _ZIP_NAMELIST_CACHE.get(zpath)
@@ -1114,10 +1130,9 @@ def iter_candidate_bundles(
                 with zipfile.ZipFile(zpath) as zf:
                     raw = zf.read(zip_member)
             env = UnityPy.load(io.BytesIO(raw), *mm_arg)
-            with _ENV_LOCK:
-                if len(_ENV_CACHE) > 48:
-                    _ENV_CACHE.clear()
-                _ENV_CACHE[ckey] = env
+            if len(env_cache) > 24:
+                env_cache.clear()
+            env_cache[ckey] = env
             return env
         except Exception:
             pass
@@ -1127,15 +1142,14 @@ def iter_candidate_bundles(
         disk_path = abdata / norm
         if disk_path.exists():
             ckey = ("disk", norm)
-            with _ENV_LOCK:
-                if ckey in _ENV_CACHE:
-                    return _ENV_CACHE[ckey]
+            env_cache = _thread_env_cache()
+            if ckey in env_cache:
+                return env_cache[ckey]
             try:
                 env = UnityPy.load(str(disk_path), *mm_arg)
-                with _ENV_LOCK:
-                    if len(_ENV_CACHE) > 48:
-                        _ENV_CACHE.clear()
-                    _ENV_CACHE[ckey] = env
+                if len(env_cache) > 24:
+                    env_cache.clear()
+                env_cache[ckey] = env
                 return env
             except Exception:
                 pass
@@ -1286,12 +1300,29 @@ def resolve_part(
             return None
 
     hide_bot = (cat_no == 105 and int(row.get("Coordinate", "0") or 0) == 2)
-    want_version = 11 if (primary_zip and cat_no == 100) else (10 if primary_zip else (10 if cat_no == 100 else 8))
+    not_bra = (cat_no in (105, 200, 210, 211) and int(row.get("NotBra", "0") or 0) == 1)
+    hide_shorts = (
+        cat_no == 106
+        and (
+            int(row.get("HideShorts", "0") or 0) == 1
+            or (primary_zip is None and item_id in VANILLA_HIDE_SHORTS_BOT_IDS)
+        )
+    ) or (cat_no == 107 and int(row.get("Coordinate", "0") or 0) == 2)
+    hide_hair = (int(row.get("HideHair", "0") or 0) != 0)
+    if cat_no == 100:
+        want_version = 12 if primary_zip else 11
+    elif cat_no in (101, 102, 103, 104):
+        want_version = 11 if primary_zip else 9
+    elif cat_no >= 105:
+        want_version = 11 if primary_zip else 9
+    else:
+        want_version = 10 if primary_zip else 8
     ckey = (part_key, want_version)
-    if ckey in _PART_RESULT_CACHE:
-        res = _PART_RESULT_CACHE[ckey]
-        if os.path.exists(res["meta"]) and os.path.exists(res["bin"]):
-            return res
+    with _CACHE_LOCK:
+        cached_res = _PART_RESULT_CACHE.get(ckey)
+    if cached_res is not None:
+        if os.path.exists(cached_res["meta"]) and os.path.exists(cached_res["bin"]):
+            return cached_res
 
     meta_path = part_dir / f"{part_key}.json"
     bin_path = part_dir / f"{part_key}.bin"
@@ -1301,7 +1332,8 @@ def resolve_part(
                 head = f.read(64)
             if f'"version": {want_version}' in head:
                 res = {"key": part_key, "meta": str(meta_path), "bin": str(bin_path), "hide_bot": hide_bot}
-                _PART_RESULT_CACHE[ckey] = res
+                with _CACHE_LOCK:
+                    _PART_RESULT_CACHE[ckey] = res
                 return res
         except Exception:
             pass
@@ -1483,7 +1515,7 @@ def resolve_part(
             if v:
                 m["textures"][k] = v
 
-    # Resolve OverInnerMask (for jacket B hiding covered inner shirt A)
+    # Resolve OverInnerMask (for jacket B hiding covered inner shirt A) & OverBraMask (for top hiding covered bra)
     over_inner_mask = None
     oim_ab = row.get("OverInnerMaskAB", "0")
     oim_name = row.get("OverInnerMask", "0")
@@ -1494,7 +1526,24 @@ def resolve_part(
                 over_inner_mask = found_oim
                 break
 
+    over_bra_mask = None
+    obm_ab = row.get("OverBraMaskAB", "0")
+    obm_name = row.get("OverBraMask", "0")
+    if obm_name and obm_name != "0":
+        eff_obm_ab = obm_ab if (obm_ab and obm_ab != "0") else main_ab
+        if eff_obm_ab and eff_obm_ab != "0":
+            for obm_env in iter_candidate_bundles(eff_obm_ab, abdata, mod_catalog, primary_zip=primary_zip):
+                found_obm = find_texture_in_env(obm_env, obm_name, tex_dir)
+                if found_obm:
+                    over_bra_mask = found_obm
+                    break
+            if not over_bra_mask and primary_zip:
+                over_bra_mask = _extract_zip_loose_png(primary_zip, eff_obm_ab, obm_name, tex_dir)
+
     part_dbs, part_colliders = extract_dynamic_bones_and_colliders(env, target_go)
+    part_anim_clip = None
+    if cat_no in (101, 102, 103, 104, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132):
+        part_anim_clip = _extract_part_anim_clip(env, part_bones, part_key)
     move_idx = pid_to_idx.get(move_pids[0]) if move_pids[0] is not None else None
     move2_idx = pid_to_idx.get(move_pids[1]) if move_pids[1] is not None else None
 
@@ -1506,6 +1555,9 @@ def resolve_part(
         "item_id": item_id,
         "kind": int(row.get("Kind", "0") or 0),
         "state_type": int(row.get("StateType", "0") or 0),
+        "not_bra": not_bra,
+        "hide_shorts": hide_shorts,
+        "hide_hair": hide_hair,
         "use_color": use_color,
         "rend_hair": rend_hair,
         "move_idx": move_idx,
@@ -1514,13 +1566,16 @@ def resolve_part(
         "hair_length_targets": hair_length_targets,
         "dynamic_bones": part_dbs,
         "colliders": part_colliders,
+        "anim_clip": part_anim_clip,
         "over_inner_mask": over_inner_mask,
+        "over_bra_mask": over_bra_mask,
         "meshes": meshes,
     }
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f)
     res = {"key": part_key, "meta": str(meta_path), "bin": str(bin_path), "hide_bot": hide_bot}
-    _PART_RESULT_CACHE[ckey] = res
+    with _CACHE_LOCK:
+        _PART_RESULT_CACHE[ckey] = res
     return res
 
 
@@ -2394,6 +2449,154 @@ def _eval_streamed_at(frames, curve_count: int, target_times: List[float]) -> Li
                     dt = t - kt
                     dst[fi] = ((d * dt + c) * dt + b) * dt + a
     return out
+
+
+def _extract_part_anim_clip(env, part_bones: List[Dict[str, Any]], part_key: str) -> Optional[Dict[str, Any]]:
+    """Extract an embedded AnimationClip from a hair/accessory prefab bundle (e.g. animated fox ears)."""
+    if not part_bones:
+        return None
+    clips = []
+    for o in env.objects:
+        if o.type.name == "AnimationClip":
+            try:
+                rd = o.read()
+                nm = getattr(rd, "m_Name", "") or ""
+                clips.append((nm, rd))
+            except Exception:
+                pass
+    if not clips:
+        return None
+
+    # Build CRC32 hash map for all full and relative transform paths in part_bones
+    hmap: Dict[int, str] = {}
+    for idx, b in enumerate(part_bones):
+        chain: List[str] = []
+        cur = idx
+        seen = set()
+        while 0 <= cur < len(part_bones) and cur not in seen:
+            seen.add(cur)
+            chain.append(part_bones[cur]["name"])
+            cur = part_bones[cur].get("parent", -1)
+        chain.reverse()
+        bname = b["name"]
+        for start in range(len(chain)):
+            rel = "/".join(chain[start:])
+            hmap[zlib.crc32(rel.encode("utf-8")) & 0xFFFFFFFF] = bname
+
+    # Prefer non-test, non-color clips first
+    clips.sort(key=lambda pair: (1 if ("test" in pair[0].lower() or "color" in pair[0].lower()) else 0, pair[0]))
+
+    for clip_name, clip_obj in clips:
+        try:
+            mc = clip_obj.m_MuscleClip
+            cd = mc.m_Clip.data
+            sc = cd.m_StreamedClip
+            dc = cd.m_DenseClip
+            cc = cd.m_ConstantClip
+            gb = clip_obj.m_ClipBindingConstant.genericBindings
+        except Exception:
+            continue
+
+        # Check if any transform binding matches part_bones
+        matched_any = any(
+            int(b.typeID) == 4 and int(b.attribute) in (1, 2, 3) and int(b.path) in hmap
+            for b in gb
+        )
+        if not matched_any:
+            continue
+
+        duration = float(getattr(mc, "m_StopTime", 0.0) or 0.0)
+        if duration <= 1e-4:
+            continue
+        fps = min(20.0, 240.0 / duration) if duration > 12.0 else 20.0
+        n_frames = max(2, int(round(duration * fps)) + 1)
+        target_times = [(duration * i) / (n_frames - 1) for i in range(n_frames)]
+
+        sc_cnt = int(sc.curveCount)
+        dc_cnt = int(dc.m_CurveCount)
+        cc_data = list(cc.data)
+        sc_samples = _eval_streamed_at(_decode_streamed_clip(sc), sc_cnt, target_times)
+
+        dc_samples: List[List[float]] = []
+        if dc_cnt > 0 and dc.m_FrameCount > 0 and dc.m_SampleArray:
+            arr = list(dc.m_SampleArray)
+            begin_t = float(dc.m_BeginTime)
+            dc_rate = float(dc.m_SampleRate)
+            dc_frames = int(dc.m_FrameCount)
+            dc_samples = [[0.0] * n_frames for _ in range(dc_cnt)]
+            for fi, t in enumerate(target_times):
+                ft = (t - begin_t) * dc_rate
+                f0 = max(0, min(dc_frames - 1, int(ft)))
+                f1 = max(0, min(dc_frames - 1, f0 + 1))
+                alpha = max(0.0, min(1.0, ft - f0))
+                base0 = f0 * dc_cnt
+                base1 = f1 * dc_cnt
+                for di in range(dc_cnt):
+                    v0 = arr[base0 + di]
+                    v1 = arr[base1 + di]
+                    dc_samples[di][fi] = v0 + (v1 - v0) * alpha
+
+        def get_curve_series(ci_idx: int) -> List[float]:
+            if ci_idx < sc_cnt:
+                return sc_samples[ci_idx]
+            elif ci_idx < sc_cnt + dc_cnt:
+                di = ci_idx - sc_cnt
+                return dc_samples[di] if di < len(dc_samples) else [0.0] * n_frames
+            else:
+                ci = ci_idx - sc_cnt - dc_cnt
+                val = float(cc_data[ci]) if 0 <= ci < len(cc_data) else 0.0
+                return [val] * n_frames
+
+        def compress_vec(frames_list: List[List[float]]) -> List[List[float]]:
+            if not frames_list:
+                return []
+            f0 = frames_list[0]
+            if all(all(abs(x - y) < 1e-4 for x, y in zip(row, f0)) for row in frames_list[1:]):
+                return [[round(x, 6) for x in f0]]
+            return [[round(x, 6) for x in row] for row in frames_list]
+
+        bone_tracks: Dict[str, Dict[str, List[List[float]]]] = {}
+        off = 0
+        for b in gb:
+            attr = int(b.attribute)
+            width = 3 if attr in (1, 3) else (4 if attr == 2 else 1)
+            if int(b.typeID) == 4 and attr in (1, 2, 3):
+                bname = hmap.get(int(b.path))
+                if bname:
+                    series = [get_curve_series(off + k) for k in range(width)]
+                    frames_vec = [[series[k][fi] for k in range(width)] for fi in range(n_frames)]
+                    tr = bone_tracks.setdefault(bname, {})
+                    if attr == 1:
+                        tr["pos"] = compress_vec(frames_vec)
+                    elif attr == 2:
+                        qframes = []
+                        for q in frames_vec:
+                            ql = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) ** 0.5
+                            qframes.append([c / ql for c in q] if ql > 1e-6 else [0.0, 0.0, 0.0, 1.0])
+                        tr["rot"] = compress_vec(qframes)
+                    elif attr == 3:
+                        tr["scale"] = compress_vec(frames_vec)
+            off += width
+
+        if bone_tracks:
+            return {
+                "name": clip_name,
+                "bundle": part_key,
+                "duration": round(duration, 6),
+                "fps": round(fps, 3),
+                "frame_count": n_frames,
+                "loop_time": True,
+                "tracks": [
+                    {
+                        "bone": bn,
+                        "pos": tr.get("pos", []),
+                        "rot": tr.get("rot", []),
+                        "scale": tr.get("scale", []),
+                    }
+                    for bn, tr in bone_tracks.items()
+                ],
+            }
+    return None
 
 
 def extract_animation_clip(

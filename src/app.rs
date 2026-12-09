@@ -6,12 +6,13 @@ use crate::backend::{
 };
 use crate::card::{
     accessory_type_name, load_card, load_coordinate, peek_card_meta, peek_coordinate_meta,
-    CostumeApplySelection, KoikatsuCard, KoikatsuCoordinate, BODY_SHAPE_NAMES, CLOTH_SLOT_NAMES,
-    COORDINATE_NAMES, FACE_SHAPE_NAMES,
+    CostumeApplySelection, KoikatsuCard, KoikatsuCoordinate, OutfitClothesCopySelection,
+    BODY_SHAPE_NAMES, CLOTH_SLOT_NAMES, COORDINATE_NAMES, FACE_SHAPE_NAMES,
 };
 use crate::db::{
-    list_direct_subfolders, CardDatabase, CardEntry, CardFilterSpec, CatalogKind, FilterState,
-    FolderTile,
+    bust_bucket_of, list_direct_subfolders, AdvancedCardFilter, CardDatabase, CardEntry,
+    CardFilterSpec, CatalogKind, CountFilterMode, FilterState, FolderTile, BUST_BUCKET_NAMES,
+    BUST_BUCKET_SHORT, COLOR_BUCKETS, HAIR_CUSTOM_BUCKET,
 };
 use crate::pose::{load_studio_pose, LoadedAnimation, StudioPose};
 use crate::procedural::{build_floor_disc, build_procedural_character};
@@ -55,6 +56,215 @@ struct AdvancedCostumeModal {
     selection: CostumeApplySelection,
 }
 
+struct CopyClothesModal {
+    src_coord: usize,
+    dst_coord: usize,
+    selection: OutfitClothesCopySelection,
+    status_note: Option<String>,
+}
+
+struct CopyAccessoriesModal {
+    src_coord: usize,
+    dst_coord: usize,
+    slots: Vec<bool>,
+    status_note: Option<String>,
+}
+
+#[derive(Default)]
+struct ItemNameCatalog {
+    vanilla_names: HashMap<(i32, i32), String>,
+    vanilla_top_kind: HashMap<i32, i32>,
+    mod_names: HashMap<(String, i32, i32), String>,
+    mod_top_kind: HashMap<(String, i32, i32), i32>,
+}
+
+impl ItemNameCatalog {
+    fn load(cache_dir: &Path) -> Self {
+        let mut out = Self::default();
+        if let Ok(text) = std::fs::read_to_string(cache_dir.join("catalog.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(cats) = v.get("categories").and_then(|x| x.as_object()) {
+                    for (cat_s, items_v) in cats {
+                        let Ok(cat_no) = cat_s.parse::<i32>() else { continue };
+                        let Some(items) = items_v.as_object() else { continue };
+                        for (id_s, row) in items {
+                            let Ok(item_id) = id_s.parse::<i32>() else { continue };
+                            if let Some(name) = row.get("Name").and_then(|x| x.as_str()) {
+                                let clean = if name == "なし" { "None" } else { name };
+                                out.vanilla_names.insert((cat_no, item_id), clean.to_string());
+                            }
+                            if cat_no == 105 {
+                                if let Some(kind) = row
+                                    .get("Kind")
+                                    .and_then(|x| x.as_str().and_then(|s| s.parse::<i32>().ok()).or_else(|| x.as_i64().map(|n| n as i32)))
+                                {
+                                    out.vanilla_top_kind.insert(item_id, kind);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(cache_dir.join("mod_catalog.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(mods) = v.get("mods").and_then(|x| x.as_object()) {
+                    for (mod_id, cats_v) in mods {
+                        let Some(cats) = cats_v.as_object() else { continue };
+                        for (cat_s, slots_v) in cats {
+                            let Ok(cat_no) = cat_s.parse::<i32>() else { continue };
+                            let Some(slots) = slots_v.as_object() else { continue };
+                            for (slot_s, row) in slots {
+                                let Ok(slot_id) = slot_s.parse::<i32>() else { continue };
+                                if let Some(name) = row.get("Name").and_then(|x| x.as_str()) {
+                                    let clean = if name == "なし" { "None" } else { name };
+                                    out.mod_names
+                                        .insert((mod_id.clone(), cat_no, slot_id), clean.to_string());
+                                }
+                                if cat_no == 105 {
+                                    if let Some(kind) = row
+                                        .get("Kind")
+                                        .and_then(|x| x.as_str().and_then(|s| s.parse::<i32>().ok()).or_else(|| x.as_i64().map(|n| n as i32)))
+                                    {
+                                        out.mod_top_kind
+                                            .insert((mod_id.clone(), cat_no, slot_id), kind);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn find_uar<'a>(
+        card: &'a KoikatsuCard,
+        coord_idx: usize,
+        suffixes: &[&str],
+    ) -> Option<&'a crate::card::UarResolveInfo> {
+        let pref = format!("outfit{coord_idx}.");
+        for suf in suffixes {
+            let full = format!("{pref}{suf}");
+            if let Some(u) = card.uar_info.iter().find(|u| u.property == full) {
+                return Some(u);
+            }
+        }
+        None
+    }
+
+    fn lookup_mod_or_vanilla(&self, uar: Option<&crate::card::UarResolveInfo>, cat_no: i32, item_id: i32) -> String {
+        if let Some(u) = uar {
+            let cat = if u.category_no > 0 { u.category_no } else { cat_no };
+            if let Some(n) = self.mod_names.get(&(u.mod_id.clone(), cat, u.slot)) {
+                return n.clone();
+            }
+            if cat != cat_no {
+                if let Some(n) = self.mod_names.get(&(u.mod_id.clone(), cat_no, u.slot)) {
+                    return n.clone();
+                }
+            }
+            return format!("Mod #{} ({})", u.slot, u.mod_id);
+        }
+        if item_id < 0 {
+            return "None".to_string();
+        }
+        self.vanilla_names
+            .get(&(cat_no, item_id))
+            .cloned()
+            .unwrap_or_else(|| if item_id == 0 { "None".to_string() } else { format!("ID {item_id}") })
+    }
+
+    fn cloth_name(&self, card: &KoikatsuCard, coord_idx: usize, slot: usize) -> String {
+        let Some(coord) = card.coordinates.get(coord_idx) else {
+            return "None".to_string();
+        };
+        let item_id = coord.parts.get(slot).map(|p| p.id).unwrap_or(-1);
+        let cat_no = [105, 106, 107, 108, 109, 110, 111, 112, 112]
+            .get(slot)
+            .copied()
+            .unwrap_or(105);
+        let uar_sufs: &[&str] = match slot {
+            0 => &["ChaFileClothes.ClothesTop"],
+            1 => &["ChaFileClothes.ClothesBot"],
+            2 => &["ChaFileClothes.ClothesBra"],
+            3 => &["ChaFileClothes.ClothesShorts"],
+            4 => &["ChaFileClothes.ClothesGloves"],
+            5 => &["ChaFileClothes.ClothesPants", "ChaFileClothes.ClothesPanst"],
+            6 => &["ChaFileClothes.ClothesSocks"],
+            7 => &["ChaFileClothes.ClothesShoesInner"],
+            8 => &["ChaFileClothes.ClothesShoesOuter"],
+            _ => &[],
+        };
+        self.lookup_mod_or_vanilla(Self::find_uar(card, coord_idx, uar_sufs), cat_no, item_id)
+    }
+
+    fn sub_part_name(&self, card: &KoikatsuCard, coord_idx: usize, sub_idx: usize) -> String {
+        let Some(coord) = card.coordinates.get(coord_idx) else {
+            return "None".to_string();
+        };
+        let top_id = coord.parts.first().map(|p| p.id).unwrap_or(0);
+        let top_uar = Self::find_uar(card, coord_idx, &["ChaFileClothes.ClothesTop"]);
+        let top_kind = if let Some(u) = top_uar {
+            let cat = if u.category_no > 0 { u.category_no } else { 105 };
+            self.mod_top_kind
+                .get(&(u.mod_id.clone(), cat, u.slot))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            self.vanilla_top_kind.get(&top_id).copied().unwrap_or(0)
+        };
+        let (cats, sufs): ([i32; 3], [&[&str]; 3]) = match top_kind {
+            1 => (
+                [200, 201, 202],
+                [
+                    &["ChaFileClothes.ClothesSailorSubA", "ChaFileClothes.ClothesSubParts0"],
+                    &["ChaFileClothes.ClothesSailorSubB", "ChaFileClothes.ClothesSubParts1"],
+                    &["ChaFileClothes.ClothesSailorSubC", "ChaFileClothes.ClothesSubParts2"],
+                ],
+            ),
+            2 => (
+                [210, 211, 212],
+                [
+                    &["ChaFileClothes.ClothesJacketSubA", "ChaFileClothes.ClothesSubParts0"],
+                    &["ChaFileClothes.ClothesJacketSubB", "ChaFileClothes.ClothesSubParts1"],
+                    &["ChaFileClothes.ClothesJacketSubC", "ChaFileClothes.ClothesSubParts2"],
+                ],
+            ),
+            _ => return "None".to_string(),
+        };
+        let sub_id = coord.sub_parts_id.get(sub_idx).copied().unwrap_or(0);
+        self.lookup_mod_or_vanilla(Self::find_uar(card, coord_idx, sufs[sub_idx]), cats[sub_idx], sub_id)
+    }
+
+    fn acc_name(&self, card: &KoikatsuCard, coord_idx: usize, slot: usize) -> String {
+        let Some(ap) = card
+            .coordinates
+            .get(coord_idx)
+            .and_then(|c| c.accessories.get(slot))
+        else {
+            return "None".to_string();
+        };
+        if ap.acc_type <= 120 {
+            return "None".to_string();
+        }
+        let acc_pref = format!("outfit{coord_idx}.accessory{slot}.");
+        let uar = card
+            .uar_info
+            .iter()
+            .find(|u| {
+                u.property.starts_with(&acc_pref)
+                    && (u.property.ends_with(".id") || u.property.ends_with("PartsInfo.id"))
+            })
+            .or_else(|| card.uar_info.iter().find(|u| u.property.starts_with(&acc_pref)));
+        if uar.is_none() && ap.id < 0 {
+            return "None".to_string();
+        }
+        self.lookup_mod_or_vanilla(uar, ap.acc_type, ap.id)
+    }
+}
+
 struct BrowserState {
     folders: Vec<(String, PathBuf)>,
     selected_folder: usize,
@@ -67,6 +277,8 @@ struct BrowserState {
     filter_show_nested: bool,
     tag_filters: HashMap<String, FilterState>,
     folder_filters: HashMap<String, FilterState>,
+    adv_filter: AdvancedCardFilter,
+    show_card_meta_badges: bool,
     scan_seq: u64,
     scanning: bool,
     scan_rx: Option<mpsc::Receiver<(u64, Vec<CardEntry>, Vec<String>)>>,
@@ -86,6 +298,8 @@ impl BrowserState {
             filter_show_nested: false,
             tag_filters: HashMap::new(),
             folder_filters: HashMap::new(),
+            adv_filter: AdvancedCardFilter::default(),
+            show_card_meta_badges: false,
             scan_seq: 0,
             scanning: false,
             scan_rx: None,
@@ -127,7 +341,11 @@ pub struct KoiRustsuApp {
     tag_editor: Option<CardTagEditorState>,
     quick_tag_input: String,
     advanced_costumes: bool,
+    advanced_filters: bool,
     advanced_costume_modal: Option<AdvancedCostumeModal>,
+    copy_clothes_modal: Option<CopyClothesModal>,
+    copy_accessories_modal: Option<CopyAccessoriesModal>,
+    item_catalog: Option<ItemNameCatalog>,
     active_costume_path: Option<String>,
 
     // Backgrounds
@@ -165,6 +383,9 @@ pub struct KoiRustsuApp {
     animate_pose: bool,
     enable_breast_physics: bool,
     enable_hair_physics: bool,
+    enable_part_anim: bool,
+    config_brow_through_hair: bool,
+    config_eyes_through_hair: bool,
     pushup_ui_is_top: bool,
 
     // Lighting & shader (Koikatsu Light Settings)
@@ -425,7 +646,11 @@ impl KoiRustsuApp {
             tag_editor: None,
             quick_tag_input: String::new(),
             advanced_costumes: false,
+            advanced_filters: false,
             advanced_costume_modal: None,
+            copy_clothes_modal: None,
+            copy_accessories_modal: None,
+            item_catalog: None,
             active_costume_path: None,
             bg_mode: if bg_paths.is_empty() { BgMode::Static } else { BgMode::Image },
             bg_paths,
@@ -447,6 +672,9 @@ impl KoiRustsuApp {
             animate_pose: true,
             enable_breast_physics: true,
             enable_hair_physics: true,
+            enable_part_anim: true,
+            config_brow_through_hair: true,
+            config_eyes_through_hair: true,
             pushup_ui_is_top: init_pushup_top,
             light_xy: [0.60, 0.25],
             shadow_type: 4,
@@ -653,6 +881,12 @@ impl KoiRustsuApp {
                         traits,
                         user_tags: Vec::new(),
                         thumb_png,
+                        hair_rgb: -1,
+                        eye_rgb: -1,
+                        eye_rgb_r: -1,
+                        bust_size: -1.0,
+                        clothes_count: -1,
+                        acc_count: -1,
                     });
                 }
             }
@@ -1079,6 +1313,9 @@ impl KoiRustsuApp {
             animate: self.animate_pose,
             enable_breast_physics: self.enable_breast_physics,
             enable_hair_physics: self.enable_hair_physics,
+            enable_part_anim: self.enable_part_anim,
+            config_brow_through_hair: self.config_brow_through_hair,
+            config_eyes_through_hair: self.config_eyes_through_hair,
             time: t,
             head_yaw,
             head_pitch,
@@ -1290,6 +1527,21 @@ impl KoiRustsuApp {
                         self.trigger_backend_extract();
                     }
 
+                    if ui
+                        .small_button("Copy Clothes")
+                        .on_hover_text("Copy selected clothes & Part A/B/C between uniforms")
+                        .clicked()
+                    {
+                        self.open_copy_clothes_modal();
+                    }
+                    if ui
+                        .small_button("Copy Acc")
+                        .on_hover_text("Copy selected accessory slots between uniforms")
+                        .clicked()
+                    {
+                        self.open_copy_accessories_modal();
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let r_icon = if self.right_panel_open {
                             egui::include_image!("../assets/icons/chevron-right.svg")
@@ -1369,9 +1621,10 @@ impl KoiRustsuApp {
             return;
         }
         egui::SidePanel::left("left_drawer")
+            .resizable(true)
             .default_width(365.0)
-            .min_width(300.0)
-            .max_width(480.0)
+            .min_width(280.0)
+            .max_width(860.0)
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(18, 21, 31, 242))
@@ -1490,6 +1743,7 @@ impl KoiRustsuApp {
             CatalogKind::Coordinates => self.active_costume_path.clone().unwrap_or_default(),
         };
         let advanced_costumes_on = self.advanced_costumes;
+        let advanced_filters_on = self.advanced_filters;
         let known_tags_snap = self.all_known_tags.clone();
 
         enum PendingAction {
@@ -1516,7 +1770,12 @@ impl KoiRustsuApp {
             };
 
             // Search box + Filters toggle
-            let active_pill_count = b.tag_filters.len() + b.folder_filters.len();
+            let adv_active_count = if advanced_filters_on && kind == CatalogKind::Cards {
+                b.adv_filter.active_count()
+            } else {
+                0
+            };
+            let active_pill_count = b.tag_filters.len() + b.folder_filters.len() + adv_active_count;
             ui.horizontal(|ui| {
                 ui.add(feather_icon(
                     egui::include_image!("../assets/icons/search.svg"),
@@ -1528,11 +1787,11 @@ impl KoiRustsuApp {
                 } else {
                     "Filters".to_string()
                 };
-                let reserve_w = if active_pill_count > 0 { 112.0 } else { 92.0 };
+                let reserve_w = if active_pill_count > 0 { 154.0 } else { 132.0 };
                 ui.add(
                     egui::TextEdit::singleline(&mut b.search)
                         .hint_text("Search / #tag -#no folder:dir...")
-                        .desired_width((ui.available_width() - reserve_w).max(90.0)),
+                        .desired_width((ui.available_width() - reserve_w).max(60.0)),
                 );
                 let fbtn = egui::Button::new(
                     RichText::new(filter_btn_lbl).size(11.5).color(
@@ -1565,6 +1824,7 @@ impl KoiRustsuApp {
                     b.search.clear();
                     b.tag_filters.clear();
                     b.folder_filters.clear();
+                    b.adv_filter.clear();
                 }
             });
 
@@ -1579,11 +1839,16 @@ impl KoiRustsuApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut b.filter_show_folders, "Show Subfolders");
                             ui.checkbox(&mut b.filter_show_nested, "Nested Items");
-                            if !b.tag_filters.is_empty() || !b.folder_filters.is_empty() || !b.search.is_empty() {
+                            if !b.tag_filters.is_empty()
+                                || !b.folder_filters.is_empty()
+                                || !b.search.is_empty()
+                                || !b.adv_filter.is_empty()
+                            {
                                 if ui.small_button("Reset Filters").clicked() {
                                     b.search.clear();
                                     b.tag_filters.clear();
                                     b.folder_filters.clear();
+                                    b.adv_filter.clear();
                                 }
                             }
                         });
@@ -1600,12 +1865,23 @@ impl KoiRustsuApp {
                         for t in b.tag_filters.keys() {
                             tag_names.insert(t.clone());
                         }
+                        let kind_salt = match kind {
+                            CatalogKind::Cards => "cards",
+                            CatalogKind::Coordinates => "coords",
+                        };
                         if !tag_names.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Tags:").size(11.0).strong().color(Color32::from_rgb(185, 195, 220)));
-                                for t in tag_names {
-                                    Self::filter_chip(ui, "#", &t, &mut b.tag_filters);
-                                }
+                            let tag_hdr = format!("Tags ({})", tag_names.len());
+                            egui::CollapsingHeader::new(
+                                RichText::new(tag_hdr).size(11.0).strong().color(Color32::from_rgb(185, 195, 220)),
+                            )
+                            .id_salt((kind_salt, "filter_tags_sec"))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for t in tag_names {
+                                        Self::filter_chip(ui, "#", &t, &mut b.tag_filters);
+                                    }
+                                });
                             });
                         }
 
@@ -1619,12 +1895,108 @@ impl KoiRustsuApp {
                             folder_names.insert(f.clone());
                         }
                         if !folder_names.is_empty() {
+                            let fld_hdr = format!("Folders ({})", folder_names.len());
+                            egui::CollapsingHeader::new(
+                                RichText::new(fld_hdr).size(11.0).strong().color(Color32::from_rgb(185, 195, 220)),
+                            )
+                            .id_salt((kind_salt, "filter_folders_sec"))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for f in folder_names {
+                                        Self::filter_chip(ui, "", &f, &mut b.folder_filters);
+                                    }
+                                });
+                            });
+                        }
+
+                        if advanced_filters_on && kind == CatalogKind::Cards {
+                            ui.separator();
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Folders:").size(11.0).strong().color(Color32::from_rgb(185, 195, 220)));
-                                for f in folder_names {
-                                    Self::filter_chip(ui, "", &f, &mut b.folder_filters);
+                                ui.label(
+                                    RichText::new("Advanced Filters (Approximate)")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(255, 130, 185)),
+                                );
+                                ui.checkbox(
+                                    &mut b.show_card_meta_badges,
+                                    RichText::new("Show on cards").size(10.5),
+                                )
+                                .on_hover_text("Show hair/eye color squares, bust size, and clothes/accessories counts on card previews");
+                            });
+                            let draw_color_row = |ui: &mut egui::Ui, label: &str, target: &mut Option<String>, include_custom: bool| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(label).size(11.0).color(Color32::from_rgb(175, 185, 210)));
+                                    if ui.selectable_label(target.is_none(), RichText::new("Any").size(10.5)).clicked() {
+                                        *target = None;
+                                    }
+                                    let extra_slice = if include_custom { &[HAIR_CUSTOM_BUCKET][..] } else { &[][..] };
+                                    for &(key, name, [r, g, b_c]) in COLOR_BUCKETS.iter().chain(extra_slice.iter()) {
+                                        let sel = target.as_deref() == Some(key);
+                                        let bg = Color32::from_rgb(r, g, b_c);
+                                        let fg = if (r as u16 * 3 + g as u16 * 6 + b_c as u16) > 1400 {
+                                            Color32::from_rgb(20, 22, 30)
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        let btn = egui::Button::new(RichText::new(name).size(10.0).color(fg))
+                                            .fill(bg)
+                                            .stroke(if sel {
+                                                Stroke::new(2.0, Color32::WHITE)
+                                            } else {
+                                                Stroke::new(0.5, Color32::from_rgb(60, 68, 90))
+                                            })
+                                            .corner_radius(CornerRadius::same(4));
+                                        let resp = ui.add(btn);
+                                        let resp = if key == "custom" {
+                                            resp.on_hover_text("Hidden base hair or custom accessory-built hair")
+                                        } else {
+                                            resp
+                                        };
+                                        if resp.clicked() {
+                                            *target = if sel { None } else { Some(key.to_string()) };
+                                        }
+                                    }
+                                });
+                            };
+                            draw_color_row(ui, "Hair:", &mut b.adv_filter.hair_color, true);
+                            draw_color_row(ui, "Eyes:", &mut b.adv_filter.eye_color, false);
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Bust:").size(11.0).color(Color32::from_rgb(175, 185, 210)));
+                                if ui.selectable_label(b.adv_filter.bust_bucket.is_none(), RichText::new("Any").size(10.5)).clicked() {
+                                    b.adv_filter.bust_bucket = None;
+                                }
+                                for (idx, bname) in BUST_BUCKET_NAMES.iter().enumerate() {
+                                    let bi = idx as u8;
+                                    let sel = b.adv_filter.bust_bucket == Some(bi);
+                                    if ui.selectable_label(sel, RichText::new(*bname).size(10.5)).clicked() {
+                                        b.adv_filter.bust_bucket = if sel { None } else { Some(bi) };
+                                    }
                                 }
                             });
+
+                            let draw_slider_row = |ui: &mut egui::Ui, label: &str, mode: &mut CountFilterMode, val: &mut i32, hi: i32| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(label).size(11.0).color(Color32::from_rgb(175, 185, 210)));
+                                    if ui.selectable_label(*mode == CountFilterMode::Min, RichText::new("Min").size(10.5)).clicked() {
+                                        *mode = if *mode == CountFilterMode::Min { CountFilterMode::Any } else { CountFilterMode::Min };
+                                    }
+                                    let slider_resp = ui.add(egui::Slider::new(val, 0..=hi));
+                                    if slider_resp.changed() && *mode == CountFilterMode::Any {
+                                        *mode = CountFilterMode::Min;
+                                    }
+                                    if ui.selectable_label(*mode == CountFilterMode::Max, RichText::new("Max").size(10.5)).clicked() {
+                                        *mode = if *mode == CountFilterMode::Max { CountFilterMode::Any } else { CountFilterMode::Max };
+                                    }
+                                    if *mode != CountFilterMode::Any && ui.small_button("×").on_hover_text("Clear").clicked() {
+                                        *mode = CountFilterMode::Any;
+                                    }
+                                });
+                            };
+                            draw_slider_row(ui, "Clothes:", &mut b.adv_filter.clothes_mode, &mut b.adv_filter.clothes_val, 9);
+                            draw_slider_row(ui, "Acc:", &mut b.adv_filter.acc_mode, &mut b.adv_filter.acc_val, 100);
                         }
                     });
             }
@@ -1671,7 +2043,10 @@ impl KoiRustsuApp {
 
             ui.add_space(3.0);
 
-            let filter = CardFilterSpec::from_query_and_pills(&b.search, &b.tag_filters, &b.folder_filters);
+            let mut filter = CardFilterSpec::from_query_and_pills(&b.search, &b.tag_filters, &b.folder_filters);
+            if advanced_filters_on && kind == CatalogKind::Cards {
+                filter.advanced = b.adv_filter.clone();
+            }
             let has_filter = !filter.is_empty();
             let root_dir = b
                 .folders
@@ -1737,9 +2112,10 @@ impl KoiRustsuApp {
                     .color(Color32::from_rgb(138, 148, 170)),
             );
 
-            let cols = 3usize;
             let spacing = 8.0;
-            let card_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32).max(80.0);
+            let avail_grid_w = (ui.available_width() - 16.0).max(200.0);
+            let cols = ((avail_grid_w / 112.0).floor() as usize).clamp(2, 6);
+            let card_w = ((avail_grid_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(72.0);
             let card_h = card_w * 1.38;
             let total_rows = grid_items.len().div_ceil(cols);
             let current_sub_snap = b.current_subpath.clone();
@@ -1749,6 +2125,7 @@ impl KoiRustsuApp {
                     CatalogKind::Cards => "cards_grid_scroll",
                     CatalogKind::Coordinates => "costumes_grid_scroll",
                 })
+                .auto_shrink([false, false])
                 .show_rows(ui, card_h, total_rows, |ui, row_range| {
                     for row_idx in row_range {
                         let start = row_idx * cols;
@@ -1906,6 +2283,117 @@ impl KoiRustsuApp {
                                                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                                                 Color32::WHITE,
                                             );
+                                        }
+
+                                        if advanced_filters_on && b.show_card_meta_badges && kind == CatalogKind::Cards {
+                                            let rgb_c32 = |rgb: i32| -> Color32 {
+                                                Color32::from_rgb(
+                                                    ((rgb >> 16) & 0xFF) as u8,
+                                                    ((rgb >> 8) & 0xFF) as u8,
+                                                    (rgb & 0xFF) as u8,
+                                                )
+                                            };
+                                            let hetero = entry.eye_rgb >= 0
+                                                && entry.eye_rgb_r >= 0
+                                                && entry.eye_rgb != entry.eye_rgb_r;
+                                            let bust_lbl = bust_bucket_of(entry.bust_size)
+                                                .and_then(|bi| BUST_BUCKET_SHORT.get(bi as usize).copied())
+                                                .unwrap_or("?");
+                                            let sw = 9.0f32;
+                                            let gap = 3.0f32;
+                                            let num_sw = 2 + usize::from(hetero);
+                                            let pill1_w = (4.0 + num_sw as f32 * (sw + gap) + 12.0).min(card_w - 8.0);
+                                            let p1 = egui::Rect::from_min_max(
+                                                egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
+                                                egui::pos2(rect.left() + 4.0 + pill1_w, rect.top() + 19.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                p1,
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(14, 18, 28, 215),
+                                            );
+                                            let mut cx = p1.left() + 3.0;
+                                            let sy = p1.center().y - sw * 0.5;
+                                            let hr = egui::Rect::from_min_size(egui::pos2(cx, sy), Vec2::splat(sw));
+                                            if entry.hair_rgb == -2 {
+                                                ui.painter().rect(
+                                                    hr,
+                                                    CornerRadius::same(2),
+                                                    Color32::from_rgb(112, 96, 146),
+                                                    Stroke::new(0.8, Color32::WHITE),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                ui.painter().text(
+                                                    hr.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "?",
+                                                    egui::FontId::proportional(8.0),
+                                                    Color32::WHITE,
+                                                );
+                                            } else if entry.hair_rgb >= 0 {
+                                                ui.painter().rect(
+                                                    hr,
+                                                    CornerRadius::same(2),
+                                                    rgb_c32(entry.hair_rgb),
+                                                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
+                                            cx += sw + gap;
+                                            if entry.eye_rgb >= 0 {
+                                                let er = egui::Rect::from_min_size(egui::pos2(cx, sy), Vec2::splat(sw));
+                                                ui.painter().rect(
+                                                    er,
+                                                    CornerRadius::same(2),
+                                                    rgb_c32(entry.eye_rgb),
+                                                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
+                                            cx += sw + gap;
+                                            if hetero {
+                                                let er2 = egui::Rect::from_min_size(egui::pos2(cx, sy), Vec2::splat(sw));
+                                                ui.painter().rect(
+                                                    er2,
+                                                    CornerRadius::same(2),
+                                                    rgb_c32(entry.eye_rgb_r),
+                                                    Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                cx += sw + gap;
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(cx + 4.5, p1.center().y),
+                                                egui::Align2::CENTER_CENTER,
+                                                bust_lbl,
+                                                egui::FontId::proportional(9.5),
+                                                Color32::from_rgb(255, 185, 215),
+                                            );
+
+                                            if entry.clothes_count >= 0 || entry.acc_count >= 0 {
+                                                let cnt_txt = format!(
+                                                    "C:{} A:{}",
+                                                    entry.clothes_count.max(0),
+                                                    entry.acc_count.max(0)
+                                                );
+                                                let pill2_w = (cnt_txt.len() as f32 * 5.2 + 8.0).clamp(38.0, card_w - 8.0);
+                                                let p2 = egui::Rect::from_min_max(
+                                                    egui::pos2(rect.left() + 4.0, rect.top() + 21.0),
+                                                    egui::pos2(rect.left() + 4.0 + pill2_w, rect.top() + 35.0),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    p2,
+                                                    CornerRadius::same(4),
+                                                    Color32::from_rgba_unmultiplied(14, 18, 28, 210),
+                                                );
+                                                ui.painter().text(
+                                                    p2.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    cnt_txt,
+                                                    egui::FontId::proportional(9.0),
+                                                    Color32::from_rgb(205, 218, 240),
+                                                );
+                                            }
                                         }
 
                                         if !entry.user_tags.is_empty() {
@@ -2574,6 +3062,393 @@ impl KoiRustsuApp {
         }
     }
 
+    fn ensure_item_catalog(&mut self) -> &ItemNameCatalog {
+        let cache_dir = self.cache_dir.clone();
+        self.item_catalog
+            .get_or_insert_with(|| ItemNameCatalog::load(&cache_dir))
+    }
+
+    fn set_shoes_type(&mut self, st: u8) {
+        let st = st.min(1);
+        if self.shoes_type != st {
+            self.shoes_type = st;
+            self.card.status.shoes_type = st;
+            self.loaded_card.status.shoes_type = st;
+            self.mesh_dirty = true;
+        }
+    }
+
+    fn open_copy_clothes_modal(&mut self) {
+        self.copy_accessories_modal = None;
+        let max_c = COORDINATE_NAMES.len().max(1);
+        let src = self.coord_idx.min(max_c - 1);
+        let dst = if max_c > 1 { (src + 1) % max_c } else { src };
+        self.copy_clothes_modal = Some(CopyClothesModal {
+            src_coord: src,
+            dst_coord: dst,
+            selection: OutfitClothesCopySelection {
+                clothes: [false; 9],
+                sub_parts: [false; 3],
+            },
+            status_note: None,
+        });
+    }
+
+    fn open_copy_accessories_modal(&mut self) {
+        self.copy_clothes_modal = None;
+        let max_c = COORDINATE_NAMES.len().max(1);
+        let src = self.coord_idx.min(max_c - 1);
+        let dst = if max_c > 1 { (src + 1) % max_c } else { src };
+        let slot_count = self
+            .card
+            .coordinates
+            .iter()
+            .map(|c| c.accessories.len())
+            .max()
+            .unwrap_or(20)
+            .max(20);
+        self.copy_accessories_modal = Some(CopyAccessoriesModal {
+            src_coord: src,
+            dst_coord: dst,
+            slots: vec![false; slot_count],
+            status_note: None,
+        });
+    }
+
+    fn apply_coord_copy_side_effects(&mut self, dst_coord: usize) {
+        self.me_tex_paths = self.card.ensure_me_textures_cached(&self.cache_dir);
+        if dst_coord == self.coord_idx {
+            self.db_solver.reset();
+            self.mesh_dirty = true;
+            self.trigger_backend_extract();
+        }
+    }
+
+    fn draw_uniform_copy_header(
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        src_coord: &mut usize,
+        dst_coord: &mut usize,
+    ) {
+        egui::Grid::new(format!("{id_salt}_hdr"))
+            .num_columns(3)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Uniform Source")
+                        .strong()
+                        .size(12.5)
+                        .color(Color32::from_rgb(200, 212, 235)),
+                );
+                ui.label("");
+                ui.label(
+                    RichText::new("Uniform Destination")
+                        .strong()
+                        .size(12.5)
+                        .color(Color32::from_rgb(255, 145, 195)),
+                );
+                ui.end_row();
+
+                let src_name = COORDINATE_NAMES.get(*src_coord).copied().unwrap_or("In School");
+                egui::ComboBox::from_id_salt(format!("{id_salt}_src"))
+                    .selected_text(src_name)
+                    .width(195.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in COORDINATE_NAMES.iter().enumerate() {
+                            ui.selectable_value(src_coord, idx, *name);
+                        }
+                    });
+                ui.label(RichText::new("▶").size(14.0).color(Color32::from_rgb(235, 240, 250)));
+                let dst_name = COORDINATE_NAMES.get(*dst_coord).copied().unwrap_or("Going Home");
+                egui::ComboBox::from_id_salt(format!("{id_salt}_dst"))
+                    .selected_text(dst_name)
+                    .width(195.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in COORDINATE_NAMES.iter().enumerate() {
+                            ui.selectable_value(dst_coord, idx, *name);
+                        }
+                    });
+                ui.end_row();
+            });
+    }
+
+    fn draw_copy_item_cell(ui: &mut egui::Ui, text: &str) {
+        let col = if text == "None" {
+            Color32::from_rgb(125, 132, 152)
+        } else {
+            Color32::from_rgb(225, 232, 245)
+        };
+        let truncated = if text.chars().count() > 26 {
+            let s: String = text.chars().take(25).collect();
+            format!("{s}…")
+        } else {
+            text.to_string()
+        };
+        let resp = ui.label(RichText::new(truncated).size(12.0).color(col));
+        if text.chars().count() > 26 {
+            resp.on_hover_text(text);
+        }
+    }
+
+    fn draw_copy_clothes_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.copy_clothes_modal.take() else {
+            return;
+        };
+        let _ = self.ensure_item_catalog();
+        let catalog = self.item_catalog.as_ref().expect("catalog initialized");
+
+        let mut keep_open = true;
+        let mut copy_now = false;
+        let mut close_now = false;
+
+        egui::Window::new("Copy Clothes (Per Uniform)")
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                Self::draw_uniform_copy_header(
+                    ui,
+                    "copy_clothes",
+                    &mut modal.src_coord,
+                    &mut modal.dst_coord,
+                );
+                ui.separator();
+
+                egui::Grid::new("copy_clothes_grid")
+                    .num_columns(3)
+                    .striped(true)
+                    .spacing([12.0, 5.0])
+                    .min_col_width(145.0)
+                    .show(ui, |ui| {
+                        // Top
+                        ui.checkbox(&mut modal.selection.clothes[0], "Top");
+                        Self::draw_copy_item_cell(ui, &catalog.cloth_name(&self.card, modal.src_coord, 0));
+                        Self::draw_copy_item_cell(ui, &catalog.cloth_name(&self.card, modal.dst_coord, 0));
+                        ui.end_row();
+
+                        // Part A / B / C (indented under Top)
+                        for (sub_idx, label) in [(0usize, "Part A"), (1, "Part B"), (2, "Part C")] {
+                            ui.horizontal(|ui| {
+                                ui.add_space(16.0);
+                                ui.checkbox(&mut modal.selection.sub_parts[sub_idx], label);
+                            });
+                            Self::draw_copy_item_cell(ui, &catalog.sub_part_name(&self.card, modal.src_coord, sub_idx));
+                            Self::draw_copy_item_cell(ui, &catalog.sub_part_name(&self.card, modal.dst_coord, sub_idx));
+                            ui.end_row();
+                        }
+
+                        // Remaining slots 1..9
+                        for slot in 1..9 {
+                            let label = CLOTH_SLOT_NAMES.get(slot).copied().unwrap_or("Part");
+                            ui.checkbox(&mut modal.selection.clothes[slot], label);
+                            Self::draw_copy_item_cell(ui, &catalog.cloth_name(&self.card, modal.src_coord, slot));
+                            Self::draw_copy_item_cell(ui, &catalog.cloth_name(&self.card, modal.dst_coord, slot));
+                            ui.end_row();
+                        }
+                    });
+
+                ui.add_space(4.0);
+                if modal.src_coord == modal.dst_coord {
+                    ui.label(
+                        RichText::new("Select a different Destination uniform to copy.")
+                            .size(11.5)
+                            .color(Color32::from_rgb(235, 175, 95)),
+                    );
+                } else if let Some(note) = &modal.status_note {
+                    ui.label(
+                        RichText::new(note)
+                            .size(11.5)
+                            .color(Color32::from_rgb(130, 225, 165)),
+                    );
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("All").clicked() {
+                        modal.selection.clothes = [true; 9];
+                        modal.selection.sub_parts = [true; 3];
+                    }
+                    if ui.button("None").clicked() {
+                        modal.selection.clothes = [false; 9];
+                        modal.selection.sub_parts = [false; 3];
+                    }
+                    let any_selected = modal.selection.clothes.iter().any(|&b| b)
+                        || modal.selection.sub_parts.iter().any(|&b| b);
+                    let can_copy = modal.src_coord != modal.dst_coord && any_selected;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_now = true;
+                        }
+                        let copy_btn = egui::Button::new(
+                            RichText::new("Copy").strong().color(Color32::WHITE),
+                        )
+                        .fill(if can_copy {
+                            Color32::from_rgb(220, 72, 136)
+                        } else {
+                            Color32::from_rgb(65, 68, 82)
+                        })
+                        .min_size(Vec2::new(88.0, 24.0));
+                        if ui.add_enabled(can_copy, copy_btn).clicked() {
+                            copy_now = true;
+                        }
+                    });
+                });
+            });
+
+        if copy_now {
+            self.card
+                .copy_clothes_between_coords(modal.src_coord, modal.dst_coord, &modal.selection);
+            self.apply_coord_copy_side_effects(modal.dst_coord);
+            let sname = COORDINATE_NAMES.get(modal.src_coord).copied().unwrap_or("Source");
+            let dname = COORDINATE_NAMES.get(modal.dst_coord).copied().unwrap_or("Destination");
+            modal.status_note = Some(format!("Copied selected clothes: {sname} -> {dname}"));
+        }
+        if keep_open && !close_now {
+            self.copy_clothes_modal = Some(modal);
+        }
+    }
+
+    fn draw_copy_accessories_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.copy_accessories_modal.take() else {
+            return;
+        };
+        let _ = self.ensure_item_catalog();
+        let catalog = self.item_catalog.as_ref().expect("catalog initialized");
+
+        let slot_count = modal
+            .slots
+            .len()
+            .max(
+                self.card
+                    .coordinates
+                    .get(modal.src_coord)
+                    .map(|c| c.accessories.len())
+                    .unwrap_or(0),
+            )
+            .max(
+                self.card
+                    .coordinates
+                    .get(modal.dst_coord)
+                    .map(|c| c.accessories.len())
+                    .unwrap_or(0),
+            )
+            .max(20);
+        if modal.slots.len() < slot_count {
+            modal.slots.resize(slot_count, false);
+        }
+
+        let mut keep_open = true;
+        let mut copy_now = false;
+        let mut close_now = false;
+
+        egui::Window::new("Copy Accessories (Per Uniform)")
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                Self::draw_uniform_copy_header(
+                    ui,
+                    "copy_acc",
+                    &mut modal.src_coord,
+                    &mut modal.dst_coord,
+                );
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("copy_acc_scroll")
+                    .max_height(390.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("copy_acc_grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .spacing([12.0, 4.0])
+                            .min_col_width(145.0)
+                            .show(ui, |ui| {
+                                for slot in 0..slot_count {
+                                    ui.checkbox(&mut modal.slots[slot], format!("{:02}", slot + 1));
+                                    Self::draw_copy_item_cell(ui, &catalog.acc_name(&self.card, modal.src_coord, slot));
+                                    Self::draw_copy_item_cell(ui, &catalog.acc_name(&self.card, modal.dst_coord, slot));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                ui.add_space(4.0);
+                if modal.src_coord == modal.dst_coord {
+                    ui.label(
+                        RichText::new("Select a different Destination uniform to copy.")
+                            .size(11.5)
+                            .color(Color32::from_rgb(235, 175, 95)),
+                    );
+                } else if let Some(note) = &modal.status_note {
+                    ui.label(
+                        RichText::new(note)
+                            .size(11.5)
+                            .color(Color32::from_rgb(130, 225, 165)),
+                    );
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("All").clicked() {
+                        modal.slots.fill(true);
+                    }
+                    if ui.button("None").clicked() {
+                        modal.slots.fill(false);
+                    }
+                    if ui.button("Equipped").clicked() {
+                        let src_accs = self
+                            .card
+                            .coordinates
+                            .get(modal.src_coord)
+                            .map(|c| c.accessories.as_slice())
+                            .unwrap_or(&[]);
+                        for (slot, b) in modal.slots.iter_mut().enumerate() {
+                            *b = src_accs
+                                .get(slot)
+                                .map(|a| a.acc_type > 120 && a.id >= 0)
+                                .unwrap_or(false);
+                        }
+                    }
+                    let any_selected = modal.slots.iter().any(|&b| b);
+                    let can_copy = modal.src_coord != modal.dst_coord && any_selected;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_now = true;
+                        }
+                        let copy_btn = egui::Button::new(
+                            RichText::new("Copy").strong().color(Color32::WHITE),
+                        )
+                        .fill(if can_copy {
+                            Color32::from_rgb(220, 72, 136)
+                        } else {
+                            Color32::from_rgb(65, 68, 82)
+                        })
+                        .min_size(Vec2::new(88.0, 24.0));
+                        if ui.add_enabled(can_copy, copy_btn).clicked() {
+                            copy_now = true;
+                        }
+                    });
+                });
+            });
+
+        if copy_now {
+            self.card
+                .copy_accessories_between_coords(modal.src_coord, modal.dst_coord, &modal.slots);
+            self.apply_coord_copy_side_effects(modal.dst_coord);
+            let sname = COORDINATE_NAMES.get(modal.src_coord).copied().unwrap_or("Source");
+            let dname = COORDINATE_NAMES.get(modal.dst_coord).copied().unwrap_or("Destination");
+            modal.status_note = Some(format!("Copied selected accessories: {sname} -> {dname}"));
+        }
+        if keep_open && !close_now {
+            self.copy_accessories_modal = Some(modal);
+        }
+    }
+
     fn draw_face_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Face Parameters").strong().size(14.5));
         let mut color_changed = false;
@@ -2590,6 +3465,19 @@ impl KoiRustsuApp {
             color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].base_color).changed();
             ui.label("Grad:");
             color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].sub_color).changed();
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Eyebrows Through Hair:").size(12.0));
+            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 0, "Config").changed();
+            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 1, "No").changed();
+            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 2, "Yes").changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Irises Through Hair:").size(12.0));
+            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 0, "Config").changed();
+            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 1, "No").changed();
+            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 2, "Yes").changed();
         });
         if color_changed {
             if !self.is_loading_assets {
@@ -2742,11 +3630,56 @@ impl KoiRustsuApp {
 
     fn draw_outfit_tab(&mut self, ui: &mut egui::Ui) {
         let cname = COORDINATE_NAMES.get(self.coord_idx).copied().unwrap_or("Outfit");
-        ui.label(RichText::new(format!("Outfit — {cname}")).strong().size(14.5));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Outfit — {cname}")).strong().size(14.5));
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Shoes:").size(12.0).color(Color32::from_rgb(165, 175, 198)));
+            let mut st = self.shoes_type;
+            ui.selectable_value(&mut st, 0, "Indoors");
+            ui.selectable_value(&mut st, 1, "Outdoors");
+            if st != self.shoes_type {
+                self.set_shoes_type(st);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Copy Clothes...").clicked() {
+                self.open_copy_clothes_modal();
+            }
+            if ui.button("Copy Accessories...").clicked() {
+                self.open_copy_accessories_modal();
+            }
+        });
         ui.separator();
         let mut changed = false;
+        let mut requested_shoes: Option<u8> = None;
         let coord_idx = self.coord_idx;
+        let active_shoes_type = self.shoes_type;
         let body_snap = crate::card::PushupBodySliders::from_body_custom(&self.card.custom.body);
+
+        let _ = self.ensure_item_catalog();
+        let (cloth_names, sub_names, acc_names) = {
+            let cat = self.item_catalog.as_ref().expect("catalog initialized");
+            let mut cnames = [const { String::new() }; 9];
+            for (slot, dst) in cnames.iter_mut().enumerate() {
+                *dst = cat.cloth_name(&self.card, coord_idx, slot);
+            }
+            let snames = [
+                cat.sub_part_name(&self.card, coord_idx, 0),
+                cat.sub_part_name(&self.card, coord_idx, 1),
+                cat.sub_part_name(&self.card, coord_idx, 2),
+            ];
+            let acc_len = self
+                .card
+                .coordinates
+                .get(coord_idx)
+                .map(|c| c.accessories.len())
+                .unwrap_or(0);
+            let anames: Vec<String> = (0..acc_len)
+                .map(|slot| cat.acc_name(&self.card, coord_idx, slot))
+                .collect();
+            (cnames, snames, anames)
+        };
 
         // Pushup section (KK_Pushup compatible controls: Type Bra/Top, Enabled, Firmness..Flatten Nipples, Advanced)
         let pushup_status = self
@@ -2856,26 +3789,66 @@ impl KoiRustsuApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, cp) in coord.parts.iter_mut().enumerate() {
                     let sname = CLOTH_SLOT_NAMES.get(i).copied().unwrap_or("Part");
-                    let resolved_name = self
-                        .rig
-                        .as_ref()
-                        .and_then(|r| r.parts.get(&format!("cloth_{i}")))
-                        .map(|p| p.name.as_str())
-                        .filter(|n| !n.is_empty());
+                    let resolved_name = cloth_names
+                        .get(i)
+                        .map(|s| s.as_str())
+                        .filter(|s| !s.is_empty() && *s != "None");
                     let title = if let Some(rn) = resolved_name {
-                        format!("{sname}: {rn} (ID {})", cp.id)
-                    } else {
+                        format!("{sname}: {rn}")
+                    } else if cp.id > 0 {
                         format!("{sname}: ID {}", cp.id)
+                    } else {
+                        format!("{sname}: None")
                     };
+                    let shoe_slot_type = match i {
+                        7 => Some(0u8),
+                        8 => Some(1u8),
+                        _ => None,
+                    };
+                    let is_active_shoe = shoe_slot_type == Some(active_shoes_type);
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(title).strong().size(12.5));
+                            if let Some(st) = shoe_slot_type {
+                                if is_active_shoe {
+                                    ui.label(
+                                        RichText::new("[Active]")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(130, 225, 165)),
+                                    );
+                                } else if ui.small_button("Use").clicked() {
+                                    requested_shoes = Some(st);
+                                }
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 for ci in cp.color_info.iter_mut().take(3).rev() {
                                     changed |= ui.color_edit_button_rgba_unmultiplied(&mut ci.base_color).changed();
                                 }
                             });
                         });
+                        if i == 0 {
+                            for (si, lbl) in [(0usize, "Part A"), (1, "Part B"), (2, "Part C")] {
+                                let sn = sub_names.get(si).map(|s| s.as_str()).unwrap_or("None");
+                                if sn != "None" {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(format!("{lbl}: {sn}"))
+                                                .size(11.3)
+                                                .color(Color32::from_rgb(180, 195, 225)),
+                                        );
+                                        if si == 2 {
+                                            if let Some(c3) = cp.color_info.get_mut(3) {
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut c3.base_color).changed();
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
                         for (ci_idx, ci) in cp.color_info.iter_mut().take(3).enumerate() {
                             if ci.pattern > 0 {
                                 ui.horizontal(|ui| {
@@ -2901,16 +3874,28 @@ impl KoiRustsuApp {
                     .accessories
                     .iter()
                     .enumerate()
-                    .filter(|(_, a)| a.acc_type > 120 && a.id > 0)
+                    .filter(|(_, a)| a.acc_type > 120 && a.id >= 0)
                     .collect();
                 if !active_acc.is_empty() {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Accessories").strong());
                     for (slot, ap) in active_acc {
-                        ui.label(format!("Slot {}: Type {} / ID {} ({})", slot + 1, ap.acc_type, ap.id, ap.parent_key));
+                        let aname = acc_names
+                            .get(slot)
+                            .map(|s| s.as_str())
+                            .filter(|s| !s.is_empty() && *s != "None");
+                        let label = if let Some(an) = aname {
+                            format!("{:02}: {an} ({})", slot + 1, ap.parent_key)
+                        } else {
+                            format!("{:02}: [{}] ID {} ({})", slot + 1, accessory_type_name(ap.acc_type), ap.id, ap.parent_key)
+                        };
+                        ui.label(RichText::new(label).size(11.8));
                     }
                 }
             });
+        }
+        if let Some(st) = requested_shoes {
+            self.set_shoes_type(st);
         }
         if changed {
             if !self.is_loading_assets {
@@ -3016,6 +4001,9 @@ impl KoiRustsuApp {
         ui.checkbox(&mut self.advanced_costumes, "Advanced costumes")
             .on_hover_text("Ask which clothes and accessories to apply when clicking a costume card");
         ui.add_space(4.0);
+        ui.checkbox(&mut self.advanced_filters, "Advanced filters")
+            .on_hover_text("Show approximate hair/eye color, bust size, clothes & accessories count filters in the Cards Filters panel");
+        ui.add_space(4.0);
         if ui
             .checkbox(&mut self.enable_breast_physics, "Enable Breast Physics")
             .changed()
@@ -3023,6 +4011,19 @@ impl KoiRustsuApp {
             if !self.enable_breast_physics {
                 self.db_solver.reset_breast();
             }
+            self.mesh_dirty = true;
+        }
+        ui.add_space(4.0);
+        if ui
+            .checkbox(&mut self.config_brow_through_hair, "Eyebrows Show Through Hair (Config)")
+            .changed()
+        {
+            self.mesh_dirty = true;
+        }
+        if ui
+            .checkbox(&mut self.config_eyes_through_hair, "Irises Show Through Hair (Config)")
+            .changed()
+        {
             self.mesh_dirty = true;
         }
         ui.add_space(4.0);
@@ -3096,11 +4097,11 @@ impl KoiRustsuApp {
                     // Shoe Type
                     ui.label(RichText::new("Displayed Shoe Type").size(12.0).color(Color32::from_rgb(165, 175, 198)));
                     ui.horizontal(|ui| {
-                        let prev = self.shoes_type;
-                        ui.selectable_value(&mut self.shoes_type, 0, "Indoors");
-                        ui.selectable_value(&mut self.shoes_type, 1, "Outdoors");
-                        if self.shoes_type != prev {
-                            self.mesh_dirty = true;
+                        let mut st = self.shoes_type;
+                        ui.selectable_value(&mut st, 0, "Indoors");
+                        ui.selectable_value(&mut st, 1, "Outdoors");
+                        if st != self.shoes_type {
+                            self.set_shoes_type(st);
                         }
                     });
 
@@ -3147,7 +4148,12 @@ impl KoiRustsuApp {
                     if ui.add(egui::Slider::new(&mut self.eye_open, 0.0..=1.0).text("Eye Open")).changed() {
                         self.mesh_dirty = true;
                     }
-                    ui.checkbox(&mut self.auto_blink, "Auto Blink");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.auto_blink, "Auto Blink");
+                        if ui.checkbox(&mut self.enable_part_anim, "Ear / Hair Anim").changed() {
+                            self.mesh_dirty = true;
+                        }
+                    });
 
                     if ui.add(egui::Slider::new(&mut self.mouth_open, 0.0..=1.0).text("Mouth Open")).changed() {
                         self.mesh_dirty = true;
@@ -3824,6 +4830,29 @@ impl KoiRustsuApp {
                                             self.mesh_dirty = true;
                                         }
                                     }
+                                    // Quick Indoor / Outdoor shoes switcher inside States Menu
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for (st_val, st_lbl) in [(0u8, "Indoors"), (1u8, "Outdoors")] {
+                                            let active = self.shoes_type == st_val;
+                                            let btn = egui::Button::new(
+                                                RichText::new(st_lbl).size(11.0).color(if active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_rgb(165, 175, 198)
+                                                }),
+                                            )
+                                            .min_size(Vec2::new(66.0, 20.0))
+                                            .fill(if active {
+                                                Color32::from_rgb(200, 68, 126)
+                                            } else {
+                                                Color32::from_rgb(38, 42, 56)
+                                            });
+                                            if ui.add(btn).clicked() {
+                                                self.set_shoes_type(st_val);
+                                            }
+                                        }
+                                    });
                                     // Body visibility toggle
                                     let b_label = if self.body_visible { "Body: Visible" } else { "Body: Hidden" };
                                     let b_btn = egui::Button::new(RichText::new(b_label).size(11.8).color(Color32::WHITE))
@@ -4114,7 +5143,9 @@ impl eframe::App for KoiRustsuApp {
             self.anim_catalog_requested = true;
             self.backend.send_list_animations(self.request_seq);
         }
-        if self.animate_pose || self.auto_blink || (self.rig.is_some() && !self.db_solver.is_settled()) {
+        let has_part_anim = self.enable_part_anim
+            && self.rig.as_ref().is_some_and(|r| r.parts.values().any(|p| p.anim_clip.is_some()));
+        if self.animate_pose || self.auto_blink || has_part_anim || (self.rig.is_some() && !self.db_solver.is_settled()) {
             self.mesh_dirty = true;
             ctx.request_repaint();
         } else if self.is_loading_assets {
@@ -4129,6 +5160,8 @@ impl eframe::App for KoiRustsuApp {
         self.draw_right_panel(ctx);
         self.draw_tag_editor_modal(ctx);
         self.draw_advanced_costume_modal(ctx);
+        self.draw_copy_clothes_modal(ctx);
+        self.draw_copy_accessories_modal(ctx);
         self.draw_console(ctx, t);
 
         if let Some(rs) = frame.wgpu_render_state() {

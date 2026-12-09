@@ -41,6 +41,216 @@ pub struct CardEntry {
     pub traits: Vec<String>,
     pub user_tags: Vec<String>,
     pub thumb_png: Vec<u8>,
+    pub hair_rgb: i32,
+    pub eye_rgb: i32,
+    pub eye_rgb_r: i32,
+    pub bust_size: f32,
+    pub clothes_count: i32,
+    pub acc_count: i32,
+}
+
+pub const COLOR_BUCKETS: [(&str, &str, [u8; 3]); 11] = [
+    ("black", "Black", [32, 32, 38]),
+    ("white", "White", [235, 238, 244]),
+    ("blonde", "Blonde", [242, 214, 108]),
+    ("brown", "Brown", [136, 86, 56]),
+    ("red", "Red", [214, 58, 64]),
+    ("orange", "Orange", [236, 134, 58]),
+    ("pink", "Pink", [242, 136, 186]),
+    ("purple", "Purple", [150, 96, 210]),
+    ("blue", "Blue", [74, 134, 232]),
+    ("cyan", "Cyan", [72, 206, 214]),
+    ("green", "Green", [86, 186, 106]),
+];
+
+pub const BUST_BUCKET_NAMES: [&str; 5] = ["Flat", "Small", "Med", "Large", "Huge"];
+pub const BUST_BUCKET_SHORT: [&str; 5] = ["F", "S", "M", "L", "H"];
+pub const HAIR_CUSTOM_BUCKET: (&str, &str, [u8; 3]) = ("custom", "Custom", [112, 96, 146]);
+
+pub fn classify_rgb_bucket(rgb: i32) -> Option<&'static str> {
+    if rgb == -2 {
+        return Some("custom");
+    }
+    if rgb < 0 {
+        return None;
+    }
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let v = max;
+    let s = if max > 1e-4 { delta / max } else { 0.0 };
+    if v < 0.22 {
+        return Some("black");
+    }
+    if s < 0.14 {
+        return Some(if v < 0.36 { "black" } else { "white" });
+    }
+    let mut h = if delta < 1e-4 {
+        0.0
+    } else if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    if h < 0.0 {
+        h += 360.0;
+    }
+    let bucket = if h >= 335.0 || h < 15.0 {
+        if s < 0.55 && v > 0.65 {
+            "pink"
+        } else if v < 0.48 && s < 0.65 {
+            "brown"
+        } else {
+            "red"
+        }
+    } else if h < 42.0 {
+        if v < 0.56 {
+            "brown"
+        } else if h >= 30.0 && s < 0.65 && v > 0.72 {
+            "blonde"
+        } else {
+            "orange"
+        }
+    } else if h < 68.0 {
+        if v < 0.50 { "brown" } else { "blonde" }
+    } else if h < 165.0 {
+        "green"
+    } else if h < 200.0 {
+        "cyan"
+    } else if h < 255.0 {
+        "blue"
+    } else if h < 305.0 {
+        "purple"
+    } else if v > 0.62 {
+        "pink"
+    } else {
+        "purple"
+    };
+    Some(bucket)
+}
+
+pub fn bust_bucket_of(bust: f32) -> Option<u8> {
+    if bust < 0.0 {
+        return None;
+    }
+    Some(if bust < 0.25 {
+        0
+    } else if bust < 0.45 {
+        1
+    } else if bust < 0.65 {
+        2
+    } else if bust < 0.85 {
+        3
+    } else {
+        4
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CountFilterMode {
+    #[default]
+    Any,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdvancedCardFilter {
+    pub hair_color: Option<String>,
+    pub eye_color: Option<String>,
+    pub bust_bucket: Option<u8>,
+    pub clothes_mode: CountFilterMode,
+    pub clothes_val: i32,
+    pub acc_mode: CountFilterMode,
+    pub acc_val: i32,
+}
+
+impl Default for AdvancedCardFilter {
+    fn default() -> Self {
+        Self {
+            hair_color: None,
+            eye_color: None,
+            bust_bucket: None,
+            clothes_mode: CountFilterMode::Any,
+            clothes_val: 0,
+            acc_mode: CountFilterMode::Any,
+            acc_val: 0,
+        }
+    }
+}
+
+impl AdvancedCardFilter {
+    pub fn is_empty(&self) -> bool {
+        self.hair_color.is_none()
+            && self.eye_color.is_none()
+            && self.bust_bucket.is_none()
+            && self.clothes_mode == CountFilterMode::Any
+            && self.acc_mode == CountFilterMode::Any
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.hair_color.is_some() as usize
+            + self.eye_color.is_some() as usize
+            + self.bust_bucket.is_some() as usize
+            + (self.clothes_mode != CountFilterMode::Any) as usize
+            + (self.acc_mode != CountFilterMode::Any) as usize
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn matches_card(&self, card: &CardEntry) -> bool {
+        if let Some(ref hc) = self.hair_color {
+            if classify_rgb_bucket(card.hair_rgb) != Some(hc.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref ec) = self.eye_color {
+            let m_l = classify_rgb_bucket(card.eye_rgb) == Some(ec.as_str());
+            let m_r = classify_rgb_bucket(card.eye_rgb_r) == Some(ec.as_str());
+            if !m_l && !m_r {
+                return false;
+            }
+        }
+        if let Some(bb) = self.bust_bucket {
+            if bust_bucket_of(card.bust_size) != Some(bb) {
+                return false;
+            }
+        }
+        match self.clothes_mode {
+            CountFilterMode::Any => {}
+            CountFilterMode::Min => {
+                if card.clothes_count < 0 || card.clothes_count < self.clothes_val {
+                    return false;
+                }
+            }
+            CountFilterMode::Max => {
+                if card.clothes_count < 0 || card.clothes_count > self.clothes_val {
+                    return false;
+                }
+            }
+        }
+        match self.acc_mode {
+            CountFilterMode::Any => {}
+            CountFilterMode::Min => {
+                if card.acc_count < 0 || card.acc_count < self.acc_val {
+                    return false;
+                }
+            }
+            CountFilterMode::Max => {
+                if card.acc_count < 0 || card.acc_count > self.acc_val {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 impl CardEntry {
@@ -69,6 +279,7 @@ pub struct CardFilterSpec {
     pub exclude_tags: Vec<String>,
     pub include_folders: Vec<String>,
     pub exclude_folders: Vec<String>,
+    pub advanced: AdvancedCardFilter,
 }
 
 impl CardFilterSpec {
@@ -79,6 +290,7 @@ impl CardFilterSpec {
             && self.exclude_tags.is_empty()
             && self.include_folders.is_empty()
             && self.exclude_folders.is_empty()
+            && self.advanced.is_empty()
     }
 
     pub fn from_query_and_pills(
@@ -215,12 +427,17 @@ impl CardFilterSpec {
                 return false;
             }
         }
+        if !self.advanced.matches_card(card) {
+            return false;
+        }
         true
     }
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -399,6 +616,20 @@ impl CardDatabase {
             );
             CREATE INDEX IF NOT EXISTS idx_card_tags_tag ON card_tags(tag);",
         )?;
+        // Non-destructive column migration for advanced card filter metadata
+        for table in ["cards", "coordinates"] {
+            for col_def in [
+                "hair_rgb INTEGER NOT NULL DEFAULT -1",
+                "eye_rgb INTEGER NOT NULL DEFAULT -1",
+                "eye_rgb_r INTEGER NOT NULL DEFAULT -1",
+                "bust_size REAL NOT NULL DEFAULT -1.0",
+                "clothes_count INTEGER NOT NULL DEFAULT -1",
+                "acc_count INTEGER NOT NULL DEFAULT -1",
+                "meta_ver INTEGER NOT NULL DEFAULT 0",
+            ] {
+                let _ = conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col_def}"), []);
+            }
+        }
         Ok(())
     }
 
@@ -473,15 +704,21 @@ impl CardDatabase {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(1);
 
-        let mut existing: HashMap<String, (i64, i64)> = HashMap::new();
+        const CARD_META_VER: i32 = 3;
+        let mut existing: HashMap<String, (i64, i64, i32)> = HashMap::new();
         {
-            let sql = format!("SELECT path, mtime_ns, size_bytes FROM {table} WHERE folder_root = ?1");
+            let sql = format!("SELECT path, mtime_ns, size_bytes, meta_ver FROM {table} WHERE folder_root = ?1");
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![&root_key], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i32>(3)?,
+                ))
             })?;
             for row in rows.flatten() {
-                existing.insert(row.0, (row.1, row.2));
+                existing.insert(row.0, (row.1, row.2, row.3));
             }
         }
 
@@ -492,8 +729,8 @@ impl CardDatabase {
             );
             let mut stmt_touch = tx.prepare_cached(&touch_sql)?;
             let upsert_sql = format!(
-                "INSERT INTO {table} (path, orig_path, folder_root, rel_dir, name, nickname, sex, traits, mtime_ns, size_bytes, thumb_png, scan_gen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "INSERT INTO {table} (path, orig_path, folder_root, rel_dir, name, nickname, sex, traits, mtime_ns, size_bytes, thumb_png, scan_gen, hair_rgb, eye_rgb, eye_rgb_r, bust_size, clothes_count, acc_count, meta_ver)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(path) DO UPDATE SET
                    orig_path = excluded.orig_path,
                    folder_root = excluded.folder_root,
@@ -505,7 +742,14 @@ impl CardDatabase {
                    mtime_ns = excluded.mtime_ns,
                    size_bytes = excluded.size_bytes,
                    thumb_png = excluded.thumb_png,
-                   scan_gen = excluded.scan_gen"
+                   scan_gen = excluded.scan_gen,
+                   hair_rgb = excluded.hair_rgb,
+                   eye_rgb = excluded.eye_rgb,
+                   eye_rgb_r = excluded.eye_rgb_r,
+                   bust_size = excluded.bust_size,
+                   clothes_count = excluded.clothes_count,
+                   acc_count = excluded.acc_count,
+                   meta_ver = excluded.meta_ver"
             );
             let mut stmt_upsert = tx.prepare_cached(&upsert_sql)?;
 
@@ -516,18 +760,58 @@ impl CardDatabase {
                     continue;
                 };
                 let rel_dir = Self::rel_dir_parts(root_dir, &p);
-                if existing.get(&pkey).copied() == Some((mtime_ns, size_bytes)) {
+                let cached_ok = existing.get(&pkey).is_some_and(|&(em, es, emv)| {
+                    em == mtime_ns && es == size_bytes && (kind != CatalogKind::Cards || emv >= CARD_META_VER)
+                });
+                if cached_ok {
                     stmt_touch.execute(params![&pkey, scan_gen, &rel_dir, &orig_path])?;
                 } else {
                     let meta_opt = match kind {
                         CatalogKind::Cards => peek_card_meta(&p).map(|s| {
-                            (s.name, s.nickname, s.sex, s.traits.join("\n"), s.thumb_png)
+                            (
+                                s.name,
+                                s.nickname,
+                                s.sex,
+                                s.traits.join("\n"),
+                                s.thumb_png,
+                                s.hair_rgb,
+                                s.eye_rgb,
+                                s.eye_rgb_r,
+                                s.bust_size as f64,
+                                s.clothes_count,
+                                s.acc_count,
+                            )
                         }),
                         CatalogKind::Coordinates => peek_coordinate_meta(&p).map(|s| {
-                            (s.name, String::new(), 1, String::new(), s.thumb_png)
+                            (
+                                s.name,
+                                String::new(),
+                                1,
+                                String::new(),
+                                s.thumb_png,
+                                -1,
+                                -1,
+                                -1,
+                                -1.0f64,
+                                -1,
+                                -1,
+                            )
                         }),
                     };
-                    if let Some((name, nickname, sex, traits_joined, thumb_png)) = meta_opt {
+                    if let Some((
+                        name,
+                        nickname,
+                        sex,
+                        traits_joined,
+                        thumb_png,
+                        hair_rgb,
+                        eye_rgb,
+                        eye_rgb_r,
+                        bust_size,
+                        clothes_count,
+                        acc_count,
+                    )) = meta_opt
+                    {
                         stmt_upsert.execute(params![
                             &pkey,
                             &orig_path,
@@ -540,7 +824,14 @@ impl CardDatabase {
                             mtime_ns,
                             size_bytes,
                             &thumb_png,
-                            scan_gen
+                            scan_gen,
+                            hair_rgb,
+                            eye_rgb,
+                            eye_rgb_r,
+                            bust_size,
+                            clothes_count,
+                            acc_count,
+                            CARD_META_VER
                         ])?;
                     }
                 }
@@ -592,7 +883,8 @@ impl CardDatabase {
 
         let mut out = Vec::new();
         let sql = format!(
-            "SELECT path, orig_path, rel_dir, name, nickname, traits, thumb_png
+            "SELECT path, orig_path, rel_dir, name, nickname, traits, thumb_png,
+                    hair_rgb, eye_rgb, eye_rgb_r, bust_size, clothes_count, acc_count
              FROM {table}
              WHERE folder_root = ?1
              ORDER BY rel_dir ASC, name COLLATE NOCASE ASC"
@@ -607,10 +899,30 @@ impl CardDatabase {
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, Vec<u8>>(6)?,
+                r.get::<_, i32>(7)?,
+                r.get::<_, i32>(8)?,
+                r.get::<_, i32>(9)?,
+                r.get::<_, f64>(10)? as f32,
+                r.get::<_, i32>(11)?,
+                r.get::<_, i32>(12)?,
             ))
         })?;
         for row in rows.flatten() {
-            let (pkey, orig_path, rel_dir, name, nickname, traits_raw, thumb_png) = row;
+            let (
+                pkey,
+                orig_path,
+                rel_dir,
+                name,
+                nickname,
+                traits_raw,
+                thumb_png,
+                hair_rgb,
+                eye_rgb,
+                eye_rgb_r,
+                bust_size,
+                clothes_count,
+                acc_count,
+            ) = row;
             let full_path = if !orig_path.is_empty() {
                 PathBuf::from(&orig_path)
             } else {
@@ -640,6 +952,12 @@ impl CardDatabase {
                 traits,
                 user_tags,
                 thumb_png,
+                hair_rgb,
+                eye_rgb,
+                eye_rgb_r,
+                bust_size,
+                clothes_count,
+                acc_count,
             });
         }
         Ok(out)
@@ -737,7 +1055,43 @@ mod tests {
             traits: vec![],
             user_tags: tags.iter().map(|s| s.to_string()).collect(),
             thumb_png: vec![],
+            hair_rgb: -1,
+            eye_rgb: -1,
+            eye_rgb_r: -1,
+            bust_size: -1.0,
+            clothes_count: -1,
+            acc_count: -1,
         }
+    }
+
+    #[test]
+    fn advanced_filter_matches_colors_bust_and_counts() {
+        let mut c = dummy_card("Mina", "", "", &[]);
+        c.hair_rgb = (130 << 16) | (70 << 8) | 185; // purple
+        c.eye_rgb = (220 << 16) | (60 << 8) | 55;   // red
+        c.eye_rgb_r = (60 << 16) | (120 << 8) | 230; // blue (heterochromia)
+        c.bust_size = 0.72; // Large (3)
+        c.clothes_count = 7;
+        c.acc_count = 12;
+
+        let mut f = AdvancedCardFilter::default();
+        f.hair_color = Some("purple".to_string());
+        f.eye_color = Some("blue".to_string()); // matches right eye!
+        f.bust_bucket = Some(3);
+        f.clothes_mode = CountFilterMode::Min;
+        f.clothes_val = 5;
+        f.acc_mode = CountFilterMode::Max;
+        f.acc_val = 20;
+        assert!(f.matches_card(&c));
+
+        f.hair_color = Some("blonde".to_string());
+        assert!(!f.matches_card(&c));
+
+        c.hair_rgb = -2; // custom / hidden / accessory hair
+        f.hair_color = Some("custom".to_string());
+        assert!(f.matches_card(&c));
+        f.hair_color = Some("black".to_string());
+        assert!(!f.matches_card(&c));
     }
 
     #[test]
@@ -798,6 +1152,12 @@ mod tests {
         let f3 = CardFilterSpec::from_query_and_pills("planet", &HashMap::new(), &HashMap::new());
         assert!(f3.matches_card(&c1));
         assert!(!f3.matches_card(&c2));
+
+        // Non-ASCII (Cyrillic/CJK) tokens must never panic on prefix byte slicing
+        for q in ["при", "привет", "-тест", "кавамото мина", "日本語"] {
+            let f = CardFilterSpec::from_query_and_pills(q, &HashMap::new(), &HashMap::new());
+            let _ = f.matches_card(&c1);
+        }
     }
 
     #[test]

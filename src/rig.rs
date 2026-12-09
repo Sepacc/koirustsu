@@ -173,6 +173,12 @@ pub struct PartMeta {
     pub item_id: i32,
     pub kind: i32,
     pub state_type: i32,
+    #[serde(default)]
+    pub not_bra: bool,
+    #[serde(default)]
+    pub hide_shorts: bool,
+    #[serde(default)]
+    pub hide_hair: bool,
     #[serde(default = "default_use_color")]
     pub use_color: [bool; 3],
     #[serde(default)]
@@ -190,7 +196,11 @@ pub struct PartMeta {
     #[serde(default)]
     pub colliders: Vec<ColliderDef>,
     #[serde(default)]
+    pub anim_clip: Option<crate::pose::LoadedAnimation>,
+    #[serde(default)]
     pub over_inner_mask: Option<String>,
+    #[serde(default)]
+    pub over_bra_mask: Option<String>,
     pub meshes: Vec<MeshMeta>,
 }
 
@@ -287,6 +297,9 @@ pub struct LoadedPart {
     pub cat_no: i32,
     pub state_type: i32,
     pub hide_bot: bool,
+    pub not_bra: bool,
+    pub hide_shorts: bool,
+    pub hide_hair: bool,
     pub use_color: [bool; 3],
     pub rend_hair: Vec<String>,
     pub move_idx: Option<usize>,
@@ -295,7 +308,9 @@ pub struct LoadedPart {
     pub hair_length_targets: Vec<HairLengthTarget>,
     pub dynamic_bones: Vec<DynamicBoneDef>,
     pub colliders: Vec<ColliderDef>,
+    pub anim_clip: Option<crate::pose::LoadedAnimation>,
     pub over_inner_mask: Option<String>,
+    pub over_bra_mask: Option<String>,
     pub meshes: Vec<LoadedMesh>,
 }
 
@@ -1153,12 +1168,15 @@ pub struct EffectiveBustState {
     pub eff_firmness: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PoseParams {
     pub pose_idx: usize,
     pub animate: bool,
     pub enable_breast_physics: bool,
     pub enable_hair_physics: bool,
+    pub enable_part_anim: bool,
+    pub config_brow_through_hair: bool,
+    pub config_eyes_through_hair: bool,
     pub time: f32,
     pub head_yaw: f32,
     pub head_pitch: f32,
@@ -1174,6 +1192,35 @@ pub struct PoseParams {
     pub custom_anim_loop: bool,
     pub studio_pose: Option<Arc<crate::pose::StudioPose>>,
     pub studio_bones: Option<Arc<HashMap<i32, crate::backend::StudioBoneEntry>>>,
+}
+
+impl Default for PoseParams {
+    fn default() -> Self {
+        Self {
+            pose_idx: 0,
+            animate: false,
+            enable_breast_physics: false,
+            enable_hair_physics: false,
+            enable_part_anim: true,
+            config_brow_through_hair: true,
+            config_eyes_through_hair: true,
+            time: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            eye_look_yaw: 0.0,
+            eye_look_pitch: 0.0,
+            eye_open: 1.0,
+            mouth_open: 0.0,
+            eyebrow_ptn: 0,
+            eyes_ptn: 0,
+            mouth_ptn: 0,
+            custom_anim: None,
+            custom_anim_time: 0.0,
+            custom_anim_loop: true,
+            studio_pose: None,
+            studio_bones: None,
+        }
+    }
 }
 
 fn load_mesh_from_bin(meta: MeshMeta, bin: &[u8]) -> Option<LoadedMesh> {
@@ -1285,6 +1332,9 @@ fn load_part_from_disk(slot_key: &str, ppaths: &crate::backend::PartPaths) -> Re
         cat_no: pmeta.cat_no,
         state_type,
         hide_bot: ppaths.hide_bot,
+        not_bra: pmeta.not_bra,
+        hide_shorts: pmeta.hide_shorts,
+        hide_hair: pmeta.hide_hair,
         use_color: pmeta.use_color,
         rend_hair: pmeta.rend_hair,
         move_idx: pmeta.move_idx,
@@ -1293,7 +1343,9 @@ fn load_part_from_disk(slot_key: &str, ppaths: &crate::backend::PartPaths) -> Re
         hair_length_targets: pmeta.hair_length_targets,
         dynamic_bones: pmeta.dynamic_bones,
         colliders: pmeta.colliders,
+        anim_clip: pmeta.anim_clip,
         over_inner_mask: pmeta.over_inner_mask,
+        over_bra_mask: pmeta.over_bra_mask,
         meshes,
     })
 }
@@ -2417,6 +2469,8 @@ impl RigAssets {
             attach,
             &HashMap::new(),
             0,
+            None,
+            None,
             out_map,
         );
     }
@@ -2428,11 +2482,22 @@ impl RigAssets {
         attach: Mat4,
         abm: &HashMap<String, Vec<crate::card::AbmBoneModifier>>,
         coord_idx: usize,
+        anim_clip: Option<&crate::pose::LoadedAnimation>,
+        anim_time: Option<f32>,
         out_map: &mut HashMap<String, Mat4>,
     ) -> Vec<Mat4> {
         if bones.is_empty() {
             return Vec::new();
         }
+        let sampled_anim: Option<HashMap<&str, (Option<Vec3>, Option<Quat>, Option<Vec3>)>> =
+            anim_clip.and_then(|clip| {
+                anim_time.map(|t| {
+                    clip.sample_all(t, true)
+                        .into_iter()
+                        .map(|(bn, ap, ar, ascl)| (bn, (ap, ar, ascl)))
+                        .collect()
+                })
+            });
         let len_rate = hair_length.clamp(0.0, 1.0);
         let mut local_mats: Vec<Mat4> = bones
             .iter()
@@ -2444,8 +2509,21 @@ impl RigAssets {
                         p.y = lt.base_length + lt.add_length * len_rate;
                     }
                 }
-                let r = Quat::from_xyzw(b.rot[0], b.rot[1], b.rot[2], b.rot[3]).normalize();
-                let s = Vec3::from(b.scale);
+                let mut r = Quat::from_xyzw(b.rot[0], b.rot[1], b.rot[2], b.rot[3]).normalize();
+                let mut s = Vec3::from(b.scale);
+                if let Some(ref sa) = sampled_anim {
+                    if let Some((ap, ar, ascl)) = sa.get(b.name.as_str()) {
+                        if let Some(v) = ap {
+                            p = *v;
+                        }
+                        if let Some(q) = ar {
+                            r = q.normalize();
+                        }
+                        if let Some(v) = ascl {
+                            s = *v;
+                        }
+                    }
+                }
                 Mat4::from_scale_rotation_translation(s, r, p)
             })
             .collect();
@@ -2692,6 +2770,42 @@ impl RigAssets {
             || lower_name.starts_with("o_bot_")
     }
 
+    /// Returns true if the top (`cloth_0`) hides the bottom slot (`cloth_1`) as a one-piece outfit.
+    fn is_top_hiding_bot(&self, clothes_state: &[u8; 9]) -> bool {
+        clothes_state[0] == 0
+            && self
+                .parts
+                .get("cloth_0")
+                .map(|p| p.hide_bot)
+                .unwrap_or(false)
+    }
+
+    /// Returns true if the active top (`cloth_0` / `top_sub_0..1`) sets `NotBra`, hiding the bra (`cloth_2`).
+    fn is_top_hiding_bra(&self, clothes_state: &[u8; 9]) -> bool {
+        clothes_state[0] < 3
+            && ["cloth_0", "top_sub_0", "top_sub_1"]
+                .iter()
+                .any(|k| self.parts.get(*k).map(|p| p.not_bra).unwrap_or(false))
+    }
+
+    /// Returns true if worn bottoms (`cloth_1`) or one-piece bra (`cloth_2`) hide panties (`cloth_3`).
+    fn is_shorts_hidden(
+        &self,
+        clothes_state: &[u8; 9],
+        shoes_type: u8,
+        top_hides_bot: bool,
+        top_hides_bra: bool,
+    ) -> bool {
+        let bot_active = !top_hides_bot && clothes_state[1] < 3 && self.slot_has_part(1, shoes_type);
+        let bot_hides_shorts = bot_active
+            && clothes_state[1] == 0
+            && self.parts.get("cloth_1").map(|p| p.hide_shorts).unwrap_or(false);
+        let bra_active = !top_hides_bra && clothes_state[2] < 3 && self.slot_has_part(2, shoes_type);
+        let bra_hides_shorts = bra_active
+            && self.parts.get("cloth_2").map(|p| p.hide_shorts).unwrap_or(false);
+        bot_hides_shorts || bra_hides_shorts
+    }
+
     pub fn effective_bust_state(
         &self,
         card: &KoikatsuCard,
@@ -2700,7 +2814,8 @@ impl RigAssets {
         shoes_type: u8,
     ) -> EffectiveBustState {
         let base = PushupBodySliders::from_body_custom(&card.custom.body);
-        let bra_worn = clothes_state[2] < 3 && self.slot_has_part(2, shoes_type);
+        let top_hides_bra = self.is_top_hiding_bra(clothes_state);
+        let bra_worn = !top_hides_bra && clothes_state[2] < 3 && self.slot_has_part(2, shoes_type);
         let top_worn = clothes_state[0] < 3 && self.slot_has_part(0, shoes_type);
         let top_cfg = card.pushup.top.get(&coord_idx);
         let bra_cfg = card.pushup.bra.get(&coord_idx);
@@ -3045,9 +3160,12 @@ impl RigAssets {
         dt: f32,
         db_solver: &mut DynamicBoneSolver,
     ) -> Vec<RenderSubmesh> {
+        let top_hides_bot = self.is_top_hiding_bot(clothes_state);
+        let top_hides_bra = self.is_top_hiding_bra(clothes_state);
+        let hide_shorts = self.is_shorts_hidden(clothes_state, shoes_type, top_hides_bot, top_hides_bra);
         let bust = self.effective_bust_state(card, coord_idx, clothes_state, shoes_type);
         let disable_nip = (clothes_state[0] == 0 && self.slot_has_part(0, shoes_type))
-            || (clothes_state[2] == 0 && self.slot_has_part(2, shoes_type))
+            || (!top_hides_bra && clothes_state[2] == 0 && self.slot_has_part(2, shoes_type))
             || (bust.pushup_active && bust.flatten_nipples);
         let (rot01, rot02, _) = if pose.enable_breast_physics {
             db_solver.step_breast(
@@ -3072,12 +3190,6 @@ impl RigAssets {
             .unwrap_or(1.0)
             .clamp(0.10, 4.0);
         let world_colliders = DynamicBoneSolver::build_world_colliders(&self.base.colliders, &rest_world_map, char_scale);
-        let top_hides_bot = clothes_state[0] == 0
-            && self
-                .parts
-                .get("cloth_0")
-                .map(|p| p.hide_bot)
-                .unwrap_or(false);
         db_solver.begin_frame();
         for db in &self.base.dynamic_bones {
             db_solver.step_chain_with_rest(
@@ -3100,8 +3212,8 @@ impl RigAssets {
             ("top_sub_0", clothes_state[0]),
             ("top_sub_1", clothes_state[0]),
             ("top_sub_2", clothes_state[0]),
-            ("cloth_2", clothes_state[2]),
-            ("cloth_3", clothes_state[3]),
+            ("cloth_2", if top_hides_bra { 3 } else { clothes_state[2] }),
+            ("cloth_3", if hide_shorts { 3 } else { clothes_state[3] }),
             ("cloth_4", clothes_state[4]),
             ("cloth_5", clothes_state[5]),
             ("cloth_6", clothes_state[6]),
@@ -3398,6 +3510,16 @@ impl RigAssets {
 
         let face_tex = find_char_me_tex("cf_m_face_00", "MainTex")
             .or_else(|| self.base.base_textures.get("face_t").cloned());
+        let show_brow_through_hair = match card.custom.face.foreground_eyebrow {
+            1 => false,
+            2 => true,
+            _ => pose.config_brow_through_hair,
+        };
+        let show_eyes_through_hair = match card.custom.face.foreground_eyes {
+            1 => false,
+            2 => true,
+            _ => pose.config_eyes_through_hair,
+        };
         if body_visible {
             for m in head_meshes {
                 let n = m.meta.name.as_str();
@@ -3433,6 +3555,14 @@ impl RigAssets {
                     let retract = head_fwd * (0.003 * char_scale * ((eye_closed - 0.25) / 0.75).clamp(0.0, 1.0));
                     for v in &mut verts {
                         let p = Vec3::from(v.position) - retract;
+                        v.position = p.to_array();
+                    }
+                } else if n == "cf_O_eyeline_low" {
+                    // Nudge lower eyelashes slightly forward so they never Z-clip into cf_O_face lower eyelid
+                    let head_fwd = head_mat.col(2).truncate().normalize_or_zero();
+                    let nudge = head_fwd * (0.0006 * char_scale);
+                    for v in &mut verts {
+                        let p = Vec3::from(v.position) + nudge;
                         v.position = p.to_array();
                     }
                 }
@@ -3584,6 +3714,8 @@ impl RigAssets {
                     [p.grad_blend, p.grad_offset_y, p.grad_scale, card.custom.face.hl_up_y]
                 } else if is_face {
                     [card.custom.face.detail_power, 0.0, 0.0, 0.0]
+                } else if n == "cf_O_eyeline_low" || (n == "cf_O_eyeline" && !is_kage) || n == "cf_O_mayuge" {
+                    [0.0, 0.0, 0.0, 1.0]
                 } else {
                     [0.0; 4]
                 },
@@ -3619,6 +3751,11 @@ impl RigAssets {
                 line_mask_path: if is_face { find_char_me_tex(&mat_clean, "AlphaMask") } else { eye_over_tex },
                 alpha_mask_chan: 0,
                 double_sided,
+                through_hair: match n {
+                    "cf_O_mayuge" => show_brow_through_hair,
+                    "cf_O_eyeline" | "cf_O_eyeline_low" | "cf_Ohitomi_L" | "cf_Ohitomi_R" | "cf_Ohitomi_L02" | "cf_Ohitomi_R02" => show_eyes_through_hair,
+                    _ => false,
+                },
                 ..Default::default()
             });
             if is_face {
@@ -3694,8 +3831,29 @@ impl RigAssets {
             }
         }
 
-        // 3. Hair (0=back, 1=front, 2=side, 3=ext)
+        // 3. Hair (0=back, 1=front, 2=side, 3=ext) — hidden if any visible accessory sets HideHair
+        let coord = card.coordinates.get(coord_idx).or_else(|| card.coordinates.first());
+        let hide_hair = coord
+            .map(|c| {
+                c.accessories.iter().enumerate().any(|(slot, ap)| {
+                    if ap.acc_type <= 120 {
+                        return false;
+                    }
+                    let is_sub = ap.hide_category != 0;
+                    let visible = if is_sub { show_acc_sub } else { show_acc_main };
+                    visible
+                        && self
+                            .parts
+                            .get(&format!("acc_{slot}"))
+                            .map(|p| p.hide_hair)
+                            .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
         for idx in 0..4 {
+            if hide_hair {
+                break;
+            }
             if let Some(part) = self.parts.get(&format!("hair_{idx}")) {
                 let hp = &card.custom.hair.parts[idx];
                 let hair_attach = world_map
@@ -3704,6 +3862,11 @@ impl RigAssets {
                     .copied()
                     .unwrap_or(head_mat);
                 let mut part_world = world_map.clone();
+                let part_anim_time = if pose.enable_part_anim {
+                    Some(pose.time)
+                } else {
+                    None
+                };
                 let mut part_world_vec = Self::eval_hair_bones_ex(
                     &part.bones,
                     &part.hair_length_targets,
@@ -3711,6 +3874,8 @@ impl RigAssets {
                     hair_attach,
                     &card.abm_bone_data,
                     coord_idx,
+                    part.anim_clip.as_ref(),
+                    part_anim_time,
                     &mut part_world,
                 );
                 if pose.enable_hair_physics {
@@ -3853,7 +4018,6 @@ impl RigAssets {
         }
 
         // 4. Clothes (respecting per-slot On/Shift/Off states & shoes_type)
-        let coord = card.coordinates.get(coord_idx).or_else(|| card.coordinates.first());
         let find_cloth_tex = |slot_idx: usize, mat_n: &str, prop: &str| -> Option<String> {
             card.me_tex_props
                 .iter()
@@ -3904,7 +4068,7 @@ impl RigAssets {
                 .map(|o| o.shader_name.to_ascii_lowercase())
         };
 
-        let push_cloth = |out: &mut Vec<RenderSubmesh>,
+        let mut push_cloth = |out: &mut Vec<RenderSubmesh>,
                           key: &str,
                           cloth_slot: usize,
                           cp: Option<&ClothPart>,
@@ -3942,8 +4106,6 @@ impl RigAssets {
                                 Some("hang")
                             } else if has_shift {
                                 Some("shift")
-                            } else if is_top_sub_c {
-                                None
                             } else {
                                 Some("on")
                             }
@@ -3951,8 +4113,6 @@ impl RigAssets {
                         1 => {
                             if has_shift {
                                 Some("shift")
-                            } else if is_top_sub_c {
-                                None
                             } else {
                                 Some("on")
                             }
@@ -4003,13 +4163,29 @@ impl RigAssets {
                 let (pc2, pt2, ptex2) = pat_info(2);
 
                 let mut cloth_world = world_map.clone();
-                let cloth_world_vec = Self::eval_part_bones_ex(
+                let mut cloth_world_vec = Self::eval_part_bones_ex(
                     &part.bones,
                     root_mat,
                     &card.abm_bone_data,
                     coord_idx,
                     &mut cloth_world,
                 );
+                // Step clothing-local DynamicBone chains (e.g. necktie/ribbon `src_ribon_00` on `top_sub_2`)
+                // against body colliders so ties and scarves drape naturally over the chest.
+                for db in &part.dynamic_bones {
+                    if !self.base.body_bones.iter().any(|b| b.name == db.root) {
+                        db_solver.step_chain_vec(
+                            key,
+                            db,
+                            &part.bones,
+                            &world_colliders,
+                            &mut cloth_world,
+                            &mut cloth_world_vec,
+                            dt,
+                            0,
+                        );
+                    }
+                }
                 let kcox_slot = match key {
                     "cloth_0" => Some("ct_clothesTop"),
                     "top_sub_0" => Some("ct_top_parts_A"),
@@ -4300,6 +4476,7 @@ impl RigAssets {
                         double_sided: true,
                         transparent_overlay,
                         alpha_layer: layer,
+                        through_hair: false,
                         pat_colors: [pc0, pc1, pc2],
                         pat_tilings: [pt0, pt1, pt2],
                         pat_tex_paths: sub_pat_paths,
@@ -4338,8 +4515,6 @@ impl RigAssets {
         let clothes_out_start = out.len();
         if let Some(c) = coord {
             let top = c.parts.first();
-            let top_id = top.map(|p| p.id).unwrap_or(0);
-            let bot_id = c.parts.get(1).map(|p| p.id).unwrap_or(0);
             let inner_alpha_mask = if clothes_state[0] < 3 {
                 self.parts
                     .get("top_sub_1")
@@ -4352,13 +4527,18 @@ impl RigAssets {
             } else {
                 0
             };
-
-            let top_hides_bot = clothes_state[0] == 0
-                && self
-                    .parts
-                    .get("cloth_0")
-                    .map(|p| p.hide_bot)
-                    .unwrap_or(false);
+            let bra_alpha_mask = if clothes_state[0] < 3 {
+                ["cloth_0", "top_sub_0", "top_sub_1"]
+                    .iter()
+                    .find_map(|k| self.parts.get(*k).and_then(|p| p.over_bra_mask.clone()))
+            } else {
+                None
+            };
+            let bra_alpha_chan = if bra_alpha_mask.is_some() {
+                if clothes_state[0] == 0 { 1 } else { 2 }
+            } else {
+                0
+            };
 
             push_cloth(&mut out, "cloth_0", 0, top, clothes_state[0], false, None, 0);
             push_cloth(&mut out, "top_sub_0", 0, top, clothes_state[0], false, inner_alpha_mask, inner_alpha_chan);
@@ -4368,10 +4548,10 @@ impl RigAssets {
                 push_cloth(&mut out, "cloth_1", 1, c.parts.get(1), clothes_state[1], false, None, 0);
             }
 
-            if clothes_state[0] != 0 || top_id == 0 {
-                push_cloth(&mut out, "cloth_2", 2, c.parts.get(2), clothes_state[2], false, None, 0);
+            if !top_hides_bra {
+                push_cloth(&mut out, "cloth_2", 2, c.parts.get(2), clothes_state[2], false, bra_alpha_mask, bra_alpha_chan);
             }
-            if clothes_state[1] != 0 || bot_id == 0 || top_hides_bot {
+            if !hide_shorts {
                 push_cloth(&mut out, "cloth_3", 3, c.parts.get(3), clothes_state[3], false, None, 0);
             }
 
@@ -4383,7 +4563,7 @@ impl RigAssets {
             } else {
                 push_cloth(&mut out, "cloth_8", 8, c.parts.get(8), clothes_state[8], false, None, 0);
             }
-            if body_visible && body_out_end > body_out_start && (clothes_state[0] < 3 || clothes_state[2] < 3) {
+            if body_visible && body_out_end > body_out_start && (clothes_state[0] < 3 || (!top_hides_bra && clothes_state[2] < 3)) {
                 Self::tuck_body_under_clothes(&mut out, body_out_start..body_out_end, &self.base.body_meshes, clothes_out_start, char_scale);
             }
             if clothes_state[0] == 0 && !top_hides_bot && clothes_state[1] < 3 {
@@ -5529,6 +5709,12 @@ mod tests {
             traits: Vec::new(),
             user_tags: Vec::new(),
             thumb_png: Vec::new(),
+            hair_rgb: -1,
+            eye_rgb: -1,
+            eye_rgb_r: -1,
+            bust_size: -1.0,
+            clothes_count: -1,
+            acc_count: -1,
         }];
         let tiles = crate::db::list_direct_subfolders(Path::new("."), "", &ws_cards, &[]);
         assert!(
@@ -7055,6 +7241,228 @@ mod tests {
             let delta = max_vert_delta(&subs);
             assert!(delta > 0.02, "Studio pose {} should move mesh, max delta={delta}", pose_path.display());
         }
+    }
+
+    #[test]
+    fn bra_panties_overbra_and_hide_hair_visibility() {
+        let abdata = std::path::PathBuf::from(r"E:\koikatsu\abdata");
+        let card_p = Path::new("Lazy.png");
+        let tights_p = Path::new(r"E:\koikatsu\UserData\coordinate\Full-Body Tights.png");
+        let ribbon_p = Path::new(r"E:\koikatsu\UserData\coordinate\Front Ribbon.png");
+        if !abdata.exists() || !card_p.exists() || !tights_p.exists() || !ribbon_p.exists() {
+            return;
+        }
+        let cache = std::path::PathBuf::from("cache");
+        let worker = crate::backend::BackendWorker::spawn(
+            "python".to_string(),
+            std::path::PathBuf::from("python/kk_backend.py"),
+            abdata,
+            cache.clone(),
+        );
+        let extract_for = |seq: u64, c: &crate::card::KoikatsuCard| -> RigAssets {
+            let req = crate::backend::build_request(c, 0, seq);
+            worker.send(req);
+            let resp = loop {
+                match worker.res_rx.recv().unwrap() {
+                    crate::backend::BackendMsg::Ready(r) => break r,
+                    crate::backend::BackendMsg::Error(e) => panic!("rig load failed: {e}"),
+                    _ => {}
+                }
+            };
+            assert!(resp.warnings.is_empty(), "unexpected warnings: {:?}", resp.warnings);
+            RigAssets::load_from_response(&resp).unwrap()
+        };
+
+        let pose = PoseParams::default();
+        let me_tex = HashMap::new();
+
+        // 1. Full-Body Tights coordinate: accessory 122/5 sets HideHair -> hides hair_0..3 when visible
+        let mut card_tights = crate::card::load_card(card_p).unwrap();
+        let coord_tights = crate::card::load_coordinate(tights_p).unwrap();
+        card_tights.apply_coordinate(0, &coord_tights, None);
+        let rig_tights = extract_for(1, &card_tights);
+        assert!(rig_tights.parts.get("acc_0").is_some_and(|p| p.hide_hair), "122/5 swimcap must set hide_hair");
+        assert!(rig_tights.parts.get("cloth_2").is_some_and(|p| p.hide_shorts), "107/19 bodytights must set hide_shorts");
+        let mut solver = DynamicBoneSolver::default();
+        let subs_bald = rig_tights.build_render_meshes_with_solver(
+            &card_tights, 0, &[0; 9], true, 0, true, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+        );
+        assert!(!subs_bald.iter().any(|s| s.name.starts_with("hair_")), "HideHair accessory must hide character hair");
+        let subs_hair = rig_tights.build_render_meshes_with_solver(
+            &card_tights, 0, &[0; 9], true, 0, false, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+        );
+        assert!(subs_hair.iter().any(|s| s.name.starts_with("hair_")), "Hiding HideHair accessory must restore hair");
+
+        // 2. Front Ribbon coordinate: Top:on keeps Bra visible with OverBraMask; 106/35 hides Shorts when Bot:on;
+        //    replacing Bot with a skirt keeps Shorts/panties visible when Bot:on; NotBra hides Bra when Top:on.
+        let mut card_rib = crate::card::load_card(card_p).unwrap();
+        let coord_rib = crate::card::load_coordinate(ribbon_p).unwrap();
+        card_rib.apply_coordinate(0, &coord_rib, None);
+        let mut rig_rib = extract_for(2, &card_rib);
+        assert!(rig_rib.parts.get("cloth_0").is_some_and(|p| !p.not_bra && p.over_bra_mask.is_some()));
+        assert!(rig_rib.parts.get("cloth_1").is_some_and(|p| p.hide_shorts));
+
+        let subs_rib = rig_rib.build_render_meshes_with_solver(
+            &card_rib, 0, &[0; 9], true, 0, true, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+        );
+        let bra_sm = subs_rib.iter().find(|s| s.name.starts_with("cloth_2_")).expect("Bra must render under Top:on when NotBra=0");
+        assert_eq!(bra_sm.alpha_mask_chan, 1, "OverBraMask must use R channel when Top:on");
+        assert!(bra_sm.alpha_mask_path.is_some());
+        assert!(!subs_rib.iter().any(|s| s.name.starts_with("cloth_3_")), "106/35 shorts must hide panties when Bot:on");
+
+        // Top:off -> Bra renders without OverBraMask
+        let subs_top_off = rig_rib.build_render_meshes_with_solver(
+            &card_rib, 0, &[3, 0, 0, 0, 0, 0, 0, 0, 0], true, 0, true, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+        );
+        let bra_unmasked = subs_top_off.iter().find(|s| s.name.starts_with("cloth_2_")).unwrap();
+        assert_eq!(bra_unmasked.alpha_mask_chan, 0, "OverBraMask must clear when Top:off");
+
+        // Skirt (hide_shorts=false) -> Panties render under Bot:on
+        let mut skirt_part = (*rig_rib.parts.get("cloth_1").unwrap().as_ref()).clone();
+        skirt_part.hide_shorts = false;
+        rig_rib.parts.insert("cloth_1".to_string(), Arc::new(skirt_part));
+        let subs_skirt = rig_rib.build_render_meshes_with_solver(
+            &card_rib, 0, &[0; 9], true, 0, true, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+        );
+        assert!(subs_skirt.iter().any(|s| s.name.starts_with("cloth_3_")), "Panties must render under skirt when Bot:on");
+
+        // NotBra=true on Top -> Bra hides when Top:on, renders in Underwear (Top:off)
+        let mut notbra_top = (*rig_rib.parts.get("cloth_0").unwrap().as_ref()).clone();
+        notbra_top.not_bra = true;
+        rig_rib.parts.insert("cloth_0".to_string(), Arc::new(notbra_top));
+        let subs_notbra = rig_rib.build_render_meshes_with_solver(
+            &card_rib, 0, &[0; 9], true, 0, true, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+        );
+        assert!(!subs_notbra.iter().any(|s| s.name.starts_with("cloth_2_")), "NotBra top must hide Bra when Top:on");
+        let subs_under = rig_rib.build_render_meshes_with_solver(
+            &card_rib, 0, &[3, 3, 0, 0, 3, 3, 0, 3, 3], true, 0, true, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+        );
+        assert!(subs_under.iter().any(|s| s.name.starts_with("cloth_2_")), "Bra must show in Underwear mode even if Top has NotBra=1");
+    }
+
+    #[test]
+    fn kawamoto_mina_full_card_check() {
+        let abdata = std::path::PathBuf::from(r"E:\koikatsu\abdata");
+        let card_p = Path::new(r"E:\koikatsu\UserData\chara\female\Koikatu_F_20261208090435506_Kawamoto Mina.png");
+        if !abdata.exists() || !card_p.exists() {
+            return;
+        }
+        let cache = std::path::PathBuf::from("cache");
+        let worker = crate::backend::BackendWorker::spawn(
+            "python".to_string(),
+            std::path::PathBuf::from("python/kk_backend.py"),
+            abdata,
+            cache.clone(),
+        );
+        let mut card = crate::card::load_card(card_p).unwrap();
+        let me_tex = card.ensure_me_textures_cached(&cache);
+        println!(
+            "Mina parsed: coords={}, uar={}, abm={}, me_tex={}, kcox={}, shoes_type={}, head_id={}",
+            card.coordinates.len(),
+            card.uar_info.len(),
+            card.abm_bone_data.len(),
+            me_tex.len(),
+            card.kcox_cached_paths.len(),
+            card.status.shoes_type,
+            card.custom.face.head_id,
+        );
+        let req = crate::backend::build_request(&card, 0, 1);
+        println!("Mina req: head_id={}, head_mod={:?}, sub={:?}, sub_mods={:?}", req.head_id, req.face_mods.get("head"), req.sub_parts, req.sub_part_mods);
+        worker.send(req);
+        let resp = loop {
+            match worker.res_rx.recv().unwrap() {
+                crate::backend::BackendMsg::Ready(r) => break r,
+                crate::backend::BackendMsg::Error(e) => panic!("rig load failed: {e}"),
+                _ => {}
+            }
+        };
+        println!("Mina resp warnings: {:?}", resp.warnings);
+        println!("Mina resp parts: {:?}", resp.parts.keys().collect::<Vec<_>>());
+        println!("Mina resp textures: {:?}", resp.textures);
+        let rig = RigAssets::load_from_response(&resp).unwrap();
+        let pose = PoseParams::default();
+        let mut solver = DynamicBoneSolver::default();
+        let mut renderer = {
+            let instance = eframe::wgpu::Instance::default();
+            pollster::block_on(instance.request_adapter(&eframe::wgpu::RequestAdapterOptions::default()))
+                .and_then(|adapter| {
+                    pollster::block_on(adapter.request_device(&eframe::wgpu::DeviceDescriptor::default(), None))
+                        .ok()
+                        .map(|(device, queue)| {
+                            let mut r = crate::renderer::SceneRenderer::new_with_device(device, queue, &cache);
+                            r.ensure_offscreen_for_test(512, 512);
+                            r
+                        })
+                })
+        };
+        let cam = crate::renderer::CameraState::default();
+
+        for st_shoes in [0u8, 1u8] {
+            let subs = rig.build_render_meshes_with_solver(
+                &card, 0, &card.status.clothes_state, true, st_shoes, true, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+            );
+            assert!(
+                subs.iter().any(|s| s.name.contains("eyeline_low")),
+                "cf_O_eyeline_low lower eyelashes must be extracted and emitted"
+            );
+            assert_eq!(card.custom.face.foreground_eyebrow, 2);
+            assert_eq!(card.custom.face.foreground_eyes, 2);
+            assert!(
+                subs.iter().any(|s| s.name == "cf_O_mayuge" && s.through_hair),
+                "eyebrows must have through_hair=true when foreground_eyebrow=2"
+            );
+            assert!(
+                subs.iter().any(|s| s.name == "cf_Ohitomi_L02" && s.through_hair),
+                "irises must have through_hair=true when foreground_eyes=2"
+            );
+            assert!(
+                rig.parts.get("hair_3").and_then(|p| p.anim_clip.as_ref()).is_some_and(|c| !c.tracks.is_empty()),
+                "fox ears hair_3 must extract embedded AnimationClip tracks"
+            );
+            let mut shift_state = card.status.clothes_state;
+            shift_state[0] = 1;
+            let shift_subs = rig.build_render_meshes_with_solver(
+                &card, 0, &shift_state, true, st_shoes, true, true, &pose, &me_tex, 1.0 / 60.0, &mut solver,
+            );
+            assert!(
+                shift_subs.iter().any(|s| s.name.starts_with("top_sub_2_")),
+                "necktie (top_sub_2) must stay visible on Top Shift"
+            );
+            let total_verts: usize = subs.iter().map(|s| s.vertices.len()).sum();
+            let total_idx: usize = subs.iter().map(|s| s.indices.len()).sum();
+            println!("Mina shoes_type={st_shoes}: submeshes={}, verts={total_verts}, tris={}", subs.len(), total_idx / 3);
+            for sm in &subs {
+                let mut min_p = Vec3::splat(f32::MAX);
+                let mut max_p = Vec3::splat(f32::MIN);
+                for (vi, v) in sm.vertices.iter().enumerate() {
+                    assert!(v.position.iter().all(|x| x.is_finite()), "Non-finite pos in {} v={}", sm.name, vi);
+                    assert!(v.normal.iter().all(|x| x.is_finite()), "Non-finite norm in {} v={}", sm.name, vi);
+                    assert!(v.uv.iter().all(|x| x.is_finite()), "Non-finite uv in {} v={}", sm.name, vi);
+                    let p = Vec3::from(v.position);
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                }
+                for &idx in &sm.indices {
+                    assert!((idx as usize) < sm.vertices.len(), "OOB index in {}", sm.name);
+                }
+                assert!(min_p.x > -5.0 && max_p.x < 5.0 && min_p.y > -5.0 && max_p.y < 5.0 && min_p.z > -5.0 && max_p.z < 5.0,
+                    "Out-of-range bounds in {}: min={min_p:?} max={max_p:?}", sm.name);
+                if st_shoes == 1 {
+                    println!("  sm {:40} kind={} layer={} overlay={} verts={:5} tris={:5} main={:?} mask={:?}",
+                        sm.name, sm.kind, sm.alpha_layer, sm.transparent_overlay,
+                        sm.vertices.len(), sm.indices.len()/3,
+                        sm.main_tex_path.as_deref().and_then(|s| Path::new(s).file_name()).and_then(|s| s.to_str()),
+                        sm.mask_tex_path.as_deref().and_then(|s| Path::new(s).file_name()).and_then(|s| s.to_str()),
+                    );
+                }
+            }
+            if let Some(ref mut r) = renderer {
+                r.set_meshes(&subs);
+                r.render(&cam, [0.6, 0.25], 0.002, 1.0, 0.74, 4, 0.55, 0.0);
+            }
+        }
+        let audit = rig.audit_loaded_character(&card, 0, &resp.warnings, &rig.build_render_meshes(&card, 0, &card.status.clothes_state, true, card.status.shoes_type, true, true, &pose, &me_tex));
+        println!("Mina audit: {audit:?}");
     }
 
 }

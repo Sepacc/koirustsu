@@ -341,6 +341,10 @@ pub struct FaceCustom {
     pub eyeline_up_weight: f32,
     pub eyeline_down_id: i32,
     pub eyeline_color: [f32; 4],
+    /// Koikatsu "Eyebrows Show Through Hair": 0 = Config Decides, 1 = No, 2 = Yes
+    pub foreground_eyebrow: u8,
+    /// Koikatsu "Irises Show Through Hair": 0 = Config Decides, 1 = No, 2 = Yes
+    pub foreground_eyes: u8,
     pub mole_id: i32,
     pub mole_color: [f32; 4],
     pub mole_layout: [f32; 4],
@@ -390,6 +394,8 @@ impl Default for FaceCustom {
             eyeline_up_weight: 0.5,
             eyeline_down_id: 0,
             eyeline_color: [0.12, 0.09, 0.09, 1.0],
+            foreground_eyebrow: 0,
+            foreground_eyes: 0,
             mole_id: 0,
             mole_color: [0.2, 0.15, 0.15, 1.0],
             mole_layout: [0.5, 0.4, 0.0, 0.5],
@@ -937,6 +943,8 @@ fn parse_custom(chunk: &[u8]) -> Result<CustomData, String> {
         eyeline_up_weight: val_f32(fm.get("eyelineUpWeight"), 0.5),
         eyeline_down_id: val_i32(fm.get("eyelineDownId"), 0),
         eyeline_color: val_color(fm.get("eyelineColor"), [0.12, 0.09, 0.09, 1.0]),
+        foreground_eyebrow: val_i32(fm.get("foregroundEyebrow"), 0).clamp(0, 2) as u8,
+        foreground_eyes: val_i32(fm.get("foregroundEyes"), 0).clamp(0, 2) as u8,
         mole_id: val_i32(fm.get("moleId"), 0),
         mole_color: val_color(fm.get("moleColor"), [0.2, 0.15, 0.15, 1.0]),
         mole_layout: val_vec4(fm.get("moleLayout"), [0.5, 0.4, 0.0, 0.5]),
@@ -2015,6 +2023,19 @@ pub struct CardSummary {
     pub sex: i32,
     pub traits: Vec<String>,
     pub thumb_png: Vec<u8>,
+    pub hair_rgb: i32,
+    pub eye_rgb: i32,
+    pub eye_rgb_r: i32,
+    pub bust_size: f32,
+    pub clothes_count: i32,
+    pub acc_count: i32,
+}
+
+fn pack_rgb_i32(c: [f32; 4]) -> i32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0).round() as i32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0).round() as i32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0).round() as i32;
+    (r << 16) | (g << 8) | b
 }
 
 /// Fast metadata + thumbnail reader for the card browser grid and SQLite index.
@@ -2053,13 +2074,28 @@ pub fn peek_card_meta(path: &Path) -> Option<CardSummary> {
     let mut nickname = String::new();
     let mut sex = 1;
     let mut traits = Vec::new();
+    let mut hair_rgb = -1i32;
+    let mut eye_rgb = -1i32;
+    let mut eye_rgb_r = -1i32;
+    let mut bust_size = -1.0f32;
+    let mut clothes_count = -1i32;
+    let mut acc_count = -1i32;
+    let mut base_hair_empty = false;
+    let mut front_side_empty = false;
+    let mut coords_parsed: Vec<CoordinateData> = Vec::new();
+    let mut kkex_slice: Option<&[u8]> = None;
     for info in lst_info {
         let im = val_map(info);
-        if val_str(im.get("name")) == "Parameter" {
-            let bpos = val_i32(im.get("pos"), 0) as usize;
-            let bsize = val_i32(im.get("size"), 0) as usize;
-            if bpos + bsize <= payload.len() {
-                if let Ok(p) = parse_parameter(&payload[bpos..bpos + bsize]) {
+        let bname = val_str(im.get("name"));
+        let bpos = val_i32(im.get("pos"), 0) as usize;
+        let bsize = val_i32(im.get("size"), 0) as usize;
+        if bpos + bsize > payload.len() {
+            continue;
+        }
+        let slice = &payload[bpos..bpos + bsize];
+        match bname.as_str() {
+            "Parameter" => {
+                if let Ok(p) = parse_parameter(slice) {
                     let full = p.full_name();
                     if full != "Unnamed" {
                         name = full;
@@ -2069,7 +2105,82 @@ pub fn peek_card_meta(path: &Path) -> Option<CardSummary> {
                     traits = p.attributes;
                 }
             }
-            break;
+            "Custom" => {
+                if let Ok(custom) = parse_custom(slice) {
+                    // Note: in Koikatsu cat 101 (back hair), id=0 is Long Hair, while id=500 (yamadamod.nohairB)
+                    // and id=205 (vanilla Bald) are empty/bald; in cat 102/103/104, id=0 is None (p_dummy).
+                    let back_id = custom.hair.parts.first().map(|p| p.id).unwrap_or(0);
+                    let front_id = custom.hair.parts.get(1).map(|p| p.id).unwrap_or(0);
+                    let side_id = custom.hair.parts.get(2).map(|p| p.id).unwrap_or(0);
+                    let back_is_bald = back_id == 500 || back_id == 205;
+                    front_side_empty = front_id == 0 && side_id == 0;
+                    base_hair_empty = back_is_bald && front_id == 0;
+                    if base_hair_empty {
+                        // Hidden / bald / accessory-built hair
+                        hair_rgb = -2;
+                    } else if back_is_bald {
+                        // Back hair is bald/none, take color from front/side hair
+                        let hc = custom
+                            .hair
+                            .parts
+                            .iter()
+                            .skip(1)
+                            .find(|hp| hp.id > 0)
+                            .map(|hp| hp.base_color)
+                            .unwrap_or([0.2, 0.2, 0.2, 1.0]);
+                        hair_rgb = pack_rgb_i32(hc);
+                    } else {
+                        let hc = custom
+                            .hair
+                            .parts
+                            .first()
+                            .map(|hp| hp.base_color)
+                            .unwrap_or([0.2, 0.2, 0.2, 1.0]);
+                        hair_rgb = pack_rgb_i32(hc);
+                    }
+                    eye_rgb = pack_rgb_i32(custom.face.pupil[0].base_color);
+                    eye_rgb_r = pack_rgb_i32(custom.face.pupil[1].base_color);
+                    bust_size = custom.body.shape_value_body.get(4).copied().unwrap_or(0.5);
+                }
+            }
+            "Coordinate" => {
+                if let Ok(coords) = parse_coordinates(slice) {
+                    coords_parsed = coords;
+                }
+            }
+            "KKEx" => {
+                kkex_slice = Some(slice);
+            }
+            _ => {}
+        }
+    }
+    if let Some(ks) = kkex_slice {
+        if !coords_parsed.is_empty() {
+            if let Ok(root) = unpack_msgpack(ks) {
+                let kkex = val_map(&root);
+                if let Some(ma_val) = kkex.get("moreAccessories").and_then(|v| kkex_plugin_map(v)) {
+                    let xml = val_str(ma_val.get("additionalAccessories"));
+                    if !xml.is_empty() {
+                        parse_more_accessories_xml(&xml, &mut coords_parsed);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(c0) = coords_parsed.first() {
+        clothes_count = c0.parts.iter().filter(|p| p.id != 0).count() as i32;
+        acc_count = c0
+            .accessories
+            .iter()
+            .filter(|a| a.acc_type != 120 && a.id != 0)
+            .count() as i32;
+        let hair_acc_count = c0
+            .accessories
+            .iter()
+            .filter(|a| a.acc_type == 121 && a.id != 0)
+            .count();
+        if base_hair_empty || (front_side_empty && hair_acc_count >= 2) || hair_acc_count >= 6 {
+            hair_rgb = -2;
         }
     }
     Some(CardSummary {
@@ -2078,6 +2189,12 @@ pub fn peek_card_meta(path: &Path) -> Option<CardSummary> {
         sex,
         traits,
         thumb_png: data[..iend].to_vec(),
+        hair_rgb,
+        eye_rgb,
+        eye_rgb_r,
+        bust_size,
+        clothes_count,
+        acc_count,
     })
 }
 
@@ -2446,6 +2563,85 @@ fn uar_matches_cloth_slot(prop: &str, outfit_prefix: &str, slot: usize) -> bool 
     cloth_slot_uar_prefixes(slot).iter().any(|p| rest.starts_with(p))
 }
 
+fn sub_part_uar_prefixes(sub_idx: usize) -> &'static [&'static str] {
+    match sub_idx {
+        0 => &[
+            "ChaFileClothes.ClothesJacketSubA",
+            "ChaFileClothes.ClothesSailorSubA",
+            "ChaFileClothes.ClothesSubParts0",
+        ],
+        1 => &[
+            "ChaFileClothes.ClothesJacketSubB",
+            "ChaFileClothes.ClothesSailorSubB",
+            "ChaFileClothes.ClothesSubParts1",
+        ],
+        2 => &[
+            "ChaFileClothes.ClothesJacketSubC",
+            "ChaFileClothes.ClothesSailorSubC",
+            "ChaFileClothes.ClothesSubParts2",
+        ],
+        _ => &[],
+    }
+}
+
+fn uar_matches_top_main(prop: &str, outfit_prefix: &str) -> bool {
+    let Some(rest) = prop.strip_prefix(outfit_prefix) else {
+        return false;
+    };
+    rest.starts_with("ChaFileClothes.ClothesTop")
+}
+
+fn uar_matches_sub_part(prop: &str, outfit_prefix: &str, sub_idx: usize) -> bool {
+    let Some(rest) = prop.strip_prefix(outfit_prefix) else {
+        return false;
+    };
+    sub_part_uar_prefixes(sub_idx).iter().any(|p| rest.starts_with(p))
+}
+
+fn kcox_key_matches(key: &str, base_keys: &[&str]) -> bool {
+    base_keys.iter().any(|&bk| {
+        key.eq_ignore_ascii_case(bk)
+            || key
+                .strip_prefix("Colormask_")
+                .or_else(|| key.strip_prefix("colormask_"))
+                .map(|tail| tail.eq_ignore_ascii_case(bk))
+                .unwrap_or(false)
+    })
+}
+
+fn copy_kcox_keys_between_coords(
+    kcox: &mut HashMap<(usize, String), (Vec<u8>, bool)>,
+    src_coord: usize,
+    dst_coord: usize,
+    base_keys: &[&str],
+) {
+    kcox.retain(|(c, k), _| !(*c == dst_coord && kcox_key_matches(k, base_keys)));
+    let to_copy: Vec<(String, (Vec<u8>, bool))> = kcox
+        .iter()
+        .filter(|((c, k), _)| *c == src_coord && kcox_key_matches(k, base_keys))
+        .map(|((_, k), v)| (k.clone(), v.clone()))
+        .collect();
+    for (k, v) in to_copy {
+        kcox.insert((dst_coord, k), v);
+    }
+}
+
+/// Selection of clothing slots & sub-parts when copying between two outfits of the same card.
+#[derive(Clone, Debug)]
+pub struct OutfitClothesCopySelection {
+    pub clothes: [bool; 9],
+    pub sub_parts: [bool; 3],
+}
+
+impl Default for OutfitClothesCopySelection {
+    fn default() -> Self {
+        Self {
+            clothes: [true; 9],
+            sub_parts: [true; 3],
+        }
+    }
+}
+
 impl KoikatsuCard {
     /// Apply all or selected parts of a `KoikatsuCoordinate` into `self.coordinates[coord_idx]`,
     /// preserving UAR mod refs, MaterialEditor overrides/textures, KCOX overlays, Pushup, HairAcc, and ABM.
@@ -2717,6 +2913,233 @@ impl KoikatsuCard {
                 entry[coord_idx] = m.clone();
             }
         }
+    }
+
+    /// Copy selected clothing slots and Top sub-parts (`Part A/B/C`) from `src_coord` to `dst_coord`
+    /// within the same card, updating `parts`, `sub_parts_id`, UAR, KCOX, Pushup, MaterialEditor, and skirt ABM.
+    pub fn copy_clothes_between_coords(
+        &mut self,
+        src_coord: usize,
+        dst_coord: usize,
+        sel: &OutfitClothesCopySelection,
+    ) {
+        if src_coord == dst_coord || src_coord >= self.coordinates.len() {
+            return;
+        }
+        while self.coordinates.len() <= dst_coord {
+            self.coordinates.push(CoordinateData::default());
+        }
+        let src_prefix = format!("outfit{src_coord}.");
+        let dst_prefix = format!("outfit{dst_coord}.");
+
+        let copy_uar_where = |uar: &mut Vec<UarResolveInfo>, pred: &dyn Fn(&str, &str) -> bool| {
+            uar.retain(|u| !pred(&u.property, &dst_prefix));
+            let cloned: Vec<UarResolveInfo> = uar
+                .iter()
+                .filter(|u| pred(&u.property, &src_prefix))
+                .filter_map(|u| {
+                    u.property.strip_prefix(&src_prefix).map(|tail| UarResolveInfo {
+                        mod_id: u.mod_id.clone(),
+                        slot: u.slot,
+                        property: format!("{dst_prefix}{tail}"),
+                        category_no: u.category_no,
+                    })
+                })
+                .collect();
+            uar.extend(cloned);
+        };
+
+        let copy_me_slot = |card: &mut KoikatsuCard, obj_type: i32, slot_i: i32| {
+            card.copy_me_coord_slot(obj_type, src_coord as i32, dst_coord as i32, slot_i);
+        };
+
+        let src_snapshot = self.coordinates[src_coord].clone();
+        {
+            let dst = &mut self.coordinates[dst_coord];
+            if dst.parts.len() < 9 {
+                dst.parts.resize(9, ClothPart::default());
+            }
+            if dst.sub_parts_id.len() < 3 {
+                dst.sub_parts_id.resize(3, 0);
+            }
+
+            // Slot 0 (Top main) & Part C color preservation
+            if sel.clothes[0] {
+                let prev_c3 = dst.parts[0].color_info.get(3).cloned();
+                let mut new_top = src_snapshot.parts.first().cloned().unwrap_or_default();
+                if !sel.sub_parts[2] {
+                    if let Some(c3) = prev_c3 {
+                        if new_top.color_info.len() < 4 {
+                            new_top.color_info.resize(4, ClothColorInfo::default());
+                        }
+                        new_top.color_info[3] = c3;
+                    }
+                }
+                dst.parts[0] = new_top;
+            }
+            // Sub-parts A, B, C
+            for sub_idx in 0..3 {
+                if !sel.sub_parts[sub_idx] {
+                    continue;
+                }
+                dst.sub_parts_id[sub_idx] = src_snapshot.sub_parts_id.get(sub_idx).copied().unwrap_or(0);
+                if sub_idx == 2 && !sel.clothes[0] {
+                    if let Some(src_c3) = src_snapshot.parts.first().and_then(|p| p.color_info.get(3)) {
+                        if dst.parts[0].color_info.len() < 4 {
+                            dst.parts[0].color_info.resize(4, ClothColorInfo::default());
+                        }
+                        dst.parts[0].color_info[3] = src_c3.clone();
+                    }
+                }
+            }
+            // Slots 1..9
+            for slot in 1..9 {
+                if !sel.clothes[slot] {
+                    continue;
+                }
+                dst.parts[slot] = src_snapshot.parts.get(slot).cloned().unwrap_or_default();
+                if slot == 2 {
+                    dst.hide_bra_opt = src_snapshot.hide_bra_opt;
+                } else if slot == 3 {
+                    dst.hide_shorts_opt = src_snapshot.hide_shorts_opt;
+                }
+            }
+        }
+
+        if sel.clothes[0] {
+            copy_uar_where(&mut self.uar_info, &uar_matches_top_main);
+            copy_kcox_keys_between_coords(&mut self.kcox_overlays, src_coord, dst_coord, &["ct_clothesTop"]);
+            if let Some(cfg) = self.pushup.top.get(&src_coord).cloned() {
+                self.pushup.has_data = true;
+                self.pushup.top.insert(dst_coord, cfg);
+            } else {
+                self.pushup.top.remove(&dst_coord);
+            }
+            copy_me_slot(self, 1, 0);
+        }
+        let sub_kcox = ["ct_top_parts_A", "ct_top_parts_B", "ct_top_parts_C"];
+        for sub_idx in 0..3 {
+            if !sel.sub_parts[sub_idx] {
+                continue;
+            }
+            copy_uar_where(&mut self.uar_info, &|p, pref| uar_matches_sub_part(p, pref, sub_idx));
+            copy_kcox_keys_between_coords(&mut self.kcox_overlays, src_coord, dst_coord, &[sub_kcox[sub_idx]]);
+        }
+        for slot in 1..9 {
+            if !sel.clothes[slot] {
+                continue;
+            }
+            copy_uar_where(&mut self.uar_info, &|p, pref| uar_matches_cloth_slot(p, pref, slot));
+            copy_kcox_keys_between_coords(&mut self.kcox_overlays, src_coord, dst_coord, cloth_slot_kcox_keys(slot));
+            if slot == 2 {
+                if let Some(cfg) = self.pushup.bra.get(&src_coord).cloned() {
+                    self.pushup.has_data = true;
+                    self.pushup.bra.insert(dst_coord, cfg);
+                } else {
+                    self.pushup.bra.remove(&dst_coord);
+                }
+            }
+            copy_me_slot(self, 1, slot as i32);
+        }
+        if sel.clothes[0] || sel.clothes[1] {
+            for (bname, mods) in self.abm_bone_data.iter_mut() {
+                if !(bname.starts_with("cf_d_sk_") || bname.starts_with("cf_j_sk_")) {
+                    continue;
+                }
+                if mods.len() > src_coord || mods.len() > dst_coord {
+                    if mods.len() <= dst_coord {
+                        mods.resize(dst_coord + 1, AbmBoneModifier::default());
+                    }
+                    mods[dst_coord] = mods.get(src_coord).cloned().unwrap_or_default();
+                }
+            }
+        }
+    }
+
+    /// Copy selected accessory slots (`slot_mask[i]`) from `src_coord` to `dst_coord` within the same card,
+    /// preserving UAR mod refs, MaterialEditor overrides, and HairAccessoryCustomizer entries.
+    pub fn copy_accessories_between_coords(
+        &mut self,
+        src_coord: usize,
+        dst_coord: usize,
+        slot_mask: &[bool],
+    ) {
+        if src_coord == dst_coord || src_coord >= self.coordinates.len() {
+            return;
+        }
+        while self.coordinates.len() <= dst_coord {
+            self.coordinates.push(CoordinateData::default());
+        }
+        let max_needed = slot_mask.iter().rposition(|&b| b).map(|i| i + 1).unwrap_or(0);
+        if max_needed == 0 {
+            return;
+        }
+        let src_acc = self.coordinates[src_coord].accessories.clone();
+        if self.coordinates[dst_coord].accessories.len() < max_needed.max(20) {
+            self.coordinates[dst_coord]
+                .accessories
+                .resize(max_needed.max(20), AccessoryPart::default());
+        }
+
+        let src_i = src_coord as i32;
+        let dst_i = dst_coord as i32;
+        for (slot, &copy_slot) in slot_mask.iter().enumerate() {
+            if !copy_slot {
+                continue;
+            }
+            self.coordinates[dst_coord].accessories[slot] =
+                src_acc.get(slot).cloned().unwrap_or_default();
+
+            let src_pref = format!("outfit{src_coord}.accessory{slot}.");
+            let dst_pref = format!("outfit{dst_coord}.accessory{slot}.");
+            self.uar_info.retain(|u| !u.property.starts_with(&dst_pref));
+            let uar_cloned: Vec<UarResolveInfo> = self
+                .uar_info
+                .iter()
+                .filter_map(|u| {
+                    u.property.strip_prefix(&src_pref).map(|tail| UarResolveInfo {
+                        mod_id: u.mod_id.clone(),
+                        slot: u.slot,
+                        property: format!("{dst_pref}{tail}"),
+                        category_no: u.category_no,
+                    })
+                })
+                .collect();
+            self.uar_info.extend(uar_cloned);
+
+            self.copy_me_coord_slot(2, src_i, dst_i, slot as i32);
+
+            if let Some(ha) = self.hair_acc_custom.get(&(src_coord, slot)).cloned() {
+                self.hair_acc_custom.insert((dst_coord, slot), ha);
+            } else {
+                self.hair_acc_custom.remove(&(dst_coord, slot));
+            }
+        }
+    }
+
+    fn copy_me_coord_slot(&mut self, obj_type: i32, src_i: i32, dst_i: i32, slot_i: i32) {
+        macro_rules! copy_vec {
+            ($field:ident) => {
+                self.$field
+                    .retain(|o| !(o.object_type == obj_type && o.coord_idx == dst_i && o.slot == slot_i));
+                let copied: Vec<_> = self
+                    .$field
+                    .iter()
+                    .filter(|o| o.object_type == obj_type && o.coord_idx == src_i && o.slot == slot_i)
+                    .cloned()
+                    .map(|mut o| {
+                        o.coord_idx = dst_i;
+                        o
+                    })
+                    .collect();
+                self.$field.extend(copied);
+            };
+        }
+        copy_vec!(me_tex_props);
+        copy_vec!(me_float_props);
+        copy_vec!(me_color_props);
+        copy_vec!(me_renderer_props);
+        copy_vec!(me_shader_props);
     }
 }
 
@@ -2992,5 +3415,146 @@ mod tests {
             }
             assert!(count > 0);
         }
+    }
+
+    #[test]
+    fn copy_clothes_and_accessories_between_coords_preserves_plugin_data() {
+        let mut card = KoikatsuCard {
+            file_path: String::new(),
+            marker: "Test".into(),
+            version: "0.0.0".into(),
+            product_no: 100,
+            card_png_bytes: vec![],
+            face_png_bytes: vec![],
+            custom: CustomData::default(),
+            coordinates: vec![CoordinateData::default(), CoordinateData::default()],
+            parameter: ParameterData::default(),
+            status: StatusData::default(),
+            uar_info: vec![],
+            me_textures: HashMap::new(),
+            me_tex_props: vec![],
+            me_float_props: vec![],
+            me_color_props: vec![],
+            me_renderer_props: vec![],
+            me_shader_props: vec![],
+            hair_acc_custom: HashMap::new(),
+            pushup: PushupData::default(),
+            kcox_overlays: HashMap::new(),
+            ksox_overlays: HashMap::new(),
+            ksox_coord_overlays: HashMap::new(),
+            kcox_cached_paths: HashMap::new(),
+            ksox_cached_paths: HashMap::new(),
+            ksox_coord_cached_paths: HashMap::new(),
+            abm_bone_data: HashMap::new(),
+        };
+        for c in &mut card.coordinates {
+            c.parts.resize(9, ClothPart::default());
+            c.sub_parts_id = vec![0, 0, 0];
+            c.accessories.resize(20, AccessoryPart::default());
+        }
+        // Populate coord 0 (In School)
+        card.coordinates[0].parts[0].id = 10;
+        card.coordinates[0].parts[0].color_info.resize(4, ClothColorInfo::default());
+        card.coordinates[0].parts[0].color_info[3].base_color = [0.1, 0.2, 0.9, 1.0];
+        card.coordinates[0].sub_parts_id = vec![11, 22, 33];
+        card.coordinates[0].parts[8].id = 77;
+        card.coordinates[0].accessories[2] = AccessoryPart {
+            acc_type: 121,
+            id: 55,
+            parent_key: "N_Head".into(),
+            ..Default::default()
+        };
+        card.uar_info.push(UarResolveInfo {
+            mod_id: "m.top".into(),
+            slot: 1,
+            property: "outfit0.ChaFileClothes.ClothesTop".into(),
+            category_no: 105,
+        });
+        card.uar_info.push(UarResolveInfo {
+            mod_id: "m.subb".into(),
+            slot: 2,
+            property: "outfit0.ChaFileClothes.ClothesJacketSubB".into(),
+            category_no: 211,
+        });
+        card.uar_info.push(UarResolveInfo {
+            mod_id: "m.acc2".into(),
+            slot: 3,
+            property: "outfit0.accessory2.PartsInfo.id".into(),
+            category_no: 121,
+        });
+        card.kcox_overlays
+            .insert((0, "Colormask_ct_top_parts_B".into()), (vec![4, 5], false));
+        card.pushup.top.insert(
+            0,
+            PushupClothConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        card.hair_acc_custom.insert(
+            (0, 2),
+            HairAccCustomInfo {
+                hair_gloss: true,
+                color_match: true,
+                ..Default::default()
+            },
+        );
+        card.me_float_props.push(MatFloatOverride {
+            object_type: 2,
+            coord_idx: 0,
+            slot: 2,
+            mat_name: "mat".into(),
+            property: "Gloss".into(),
+            value: 0.75,
+        });
+
+        // Target coord 1 starts with its own Part A/C & Top
+        card.coordinates[1].parts[0].id = 99;
+        card.coordinates[1].sub_parts_id = vec![100, 200, 300];
+        card.uar_info.push(UarResolveInfo {
+            mod_id: "old.subb".into(),
+            slot: 9,
+            property: "outfit1.ChaFileClothes.ClothesJacketSubB".into(),
+            category_no: 211,
+        });
+
+        // Copy only Part B and Outdoor Shoes from coord 0 -> coord 1
+        let mut sel = OutfitClothesCopySelection {
+            clothes: [false; 9],
+            sub_parts: [false; 3],
+        };
+        sel.sub_parts[1] = true;
+        sel.clothes[8] = true;
+        card.copy_clothes_between_coords(0, 1, &sel);
+
+        assert_eq!(card.coordinates[1].parts[0].id, 99, "Top must remain unchanged");
+        assert_eq!(card.coordinates[1].sub_parts_id, vec![100, 22, 300], "Only Part B copied");
+        assert_eq!(card.coordinates[1].parts[8].id, 77, "Outdoor shoes copied");
+        assert!(card
+            .uar_info
+            .iter()
+            .any(|u| u.property == "outfit1.ChaFileClothes.ClothesJacketSubB" && u.mod_id == "m.subb"));
+        assert!(!card.uar_info.iter().any(|u| u.mod_id == "old.subb"));
+        assert!(!card
+            .uar_info
+            .iter()
+            .any(|u| u.property == "outfit1.ChaFileClothes.ClothesTop"));
+        assert!(card.kcox_overlays.contains_key(&(1, "Colormask_ct_top_parts_B".into())));
+        assert!(!card.pushup.top.contains_key(&1));
+
+        // Copy only accessory slot 2 from coord 0 -> coord 1
+        let mut acc_mask = vec![false; 20];
+        acc_mask[2] = true;
+        card.copy_accessories_between_coords(0, 1, &acc_mask);
+        assert_eq!(card.coordinates[1].accessories[2].id, 55);
+        assert!(card
+            .uar_info
+            .iter()
+            .any(|u| u.property == "outfit1.accessory2.PartsInfo.id" && u.mod_id == "m.acc2"));
+        assert!(card.hair_acc_custom.get(&(1, 2)).map(|h| h.color_match).unwrap_or(false));
+        assert!(card
+            .me_float_props
+            .iter()
+            .any(|o| o.object_type == 2 && o.coord_idx == 1 && o.slot == 2));
     }
 }

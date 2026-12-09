@@ -82,11 +82,16 @@ struct VertexOut {
     @location(4) uv1: vec2<f32>,
 };
 
+fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    return select(vec3<f32>(0.0, 1.0, 0.0), v * inverseSqrt(l2), l2 > 1e-12);
+}
+
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.world_pos = in.position;
-    out.world_normal = normalize(in.normal);
+    out.world_normal = safe_normalize(in.normal);
     out.uv = in.uv;
     out.uv2 = in.uv2;
     out.uv1 = in.uv1;
@@ -97,7 +102,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
 @vertex
 fn vs_outline(in: VertexIn) -> VertexOut {
     var out: VertexOut;
-    let n = normalize(in.normal);
+    let n = safe_normalize(in.normal);
     let dist = length(scene.camera_pos.xyz - in.position);
     let width = scene.light_dir.w * clamp(dist * 0.55, 0.30, 1.4);
     let extruded = in.position + n * width;
@@ -125,8 +130,7 @@ fn srgb_to_lin(c: vec3<f32>) -> vec3<f32> {
 fn apply_lut(lit: vec3<f32>) -> vec3<f32> {
     let srgb = clamp(lin_to_srgb(lit), vec3<f32>(0.0), vec3<f32>(1.0));
     let lut_uv = srgb * (31.0 / 32.0) + vec3<f32>(0.5 / 32.0);
-    let lut_lin = srgb_to_lin(textureSampleLevel(t_lut, s_lut, lut_uv, 0.0).rgb);
-    return mix(lit, lut_lin, 0.65);
+    return srgb_to_lin(textureSampleLevel(t_lut, s_lut, lut_uv, 0.0).rgb);
 }
 
 fn overlay_c(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
@@ -154,6 +158,10 @@ fn fs_outline(in: VertexOut) -> @location(0) vec4<f32> {
     if (mat.params.y > 0.5) {
         let tex = textureSample(t_main, s_tex, in.uv);
         if (tex.a < 0.25) {
+            discard;
+        }
+        // Do not extrude dark outline inward over the face mouth interior cavity
+        if (mat.params.x > 0.5 && mat.params.x < 1.5 && mat.extra2.z < 1.5 && tex.r < 0.35) {
             discard;
         }
     }
@@ -243,12 +251,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let eye_side = select(-1.0, 1.0, mat.pat_color2.x > 0.0);
             let center = vec2<f32>(0.5, 0.5);
             let p_scale = vec2<f32>(
-                mix(0.80, 1.22, clamp(mat.pat_color1.x, 0.0, 1.0)),
-                mix(0.80, 1.22, clamp(mat.pat_color1.y, 0.0, 1.0))
+                mix(0.56, 0.94, clamp(mat.pat_color1.x, 0.0, 1.0)),
+                mix(0.56, 0.94, clamp(mat.pat_color1.y, 0.0, 1.0))
             );
             let p_off = vec2<f32>(
-                (clamp(mat.pat_color1.z, 0.0, 1.0) - 0.5) * 0.045 * eye_side,
-                (clamp(mat.pat_color1.w, 0.0, 1.0) - 0.5) * 0.045
+                (clamp(mat.pat_color1.z, 0.0, 1.0) - 0.5) * 0.055 * eye_side,
+                (0.5 - clamp(mat.pat_color1.w, 0.0, 1.0)) * 0.055
             );
             iris_uv = (in.uv - center - p_off) / p_scale + center;
             in_iris = step(0.01, iris_uv.x) * step(iris_uv.x, 0.99) * step(0.01, iris_uv.y) * step(iris_uv.y, 0.99);
@@ -278,15 +286,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             grad_t = textureSample(t_detail, s_tex, g_uv).r;
         }
         // Koikatsu: hitomigrad_000 is all 1.0 (white -> 100% base_color); 001..003 transition sub_color (0) -> base_color (1)
-        let iris_col = lin_to_srgb(mix(mat.color2.rgb, mat.base_color.rgb, grad_t));
-        let t_srgb = clamp(lin_to_srgb(iris_tex.rgb), vec3<f32>(0.0), vec3<f32>(1.0));
-        let vl_lo = vec3<f32>(1.0) - (vec3<f32>(1.0) - iris_col) * 0.5 / max(t_srgb, vec3<f32>(0.005));
-        let vl_hi = iris_col / max(2.0 * (vec3<f32>(1.0) - t_srgb), vec3<f32>(0.005));
-        let vl = clamp(select(vl_lo, vl_hi, t_srgb > vec3<f32>(0.5)), vec3<f32>(0.0), vec3<f32>(1.0));
-        let mul_col = iris_col * t_srgb;
-        let tex_luma = dot(t_srgb, vec3<f32>(0.3333));
-        let blend = clamp(mat.extra2.x, 0.0, 1.0) * smoothstep(0.02, 0.14, tex_luma);
-        var col = srgb_to_lin(mix(mul_col, vl, blend));
+        // Gentler linear ColorBurn + Multiply preserves warm peach/terracotta & purple tones without crushing G/B to red.
+        let iris_col = mix(mat.color2.rgb, mat.base_color.rgb, grad_t);
+        let t_lin = clamp(iris_tex.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let cb_col = clamp(vec3<f32>(1.0) - (vec3<f32>(1.0) - iris_col) / max(t_lin * 1.55, vec3<f32>(0.005)), vec3<f32>(0.0), vec3<f32>(1.0));
+        let mul_col = iris_col * t_lin;
+        let tex_luma = dot(t_lin, vec3<f32>(0.3333));
+        let blend = clamp(mat.extra2.x * 0.75, 0.0, 1.0) * smoothstep(0.005, 0.05, tex_luma);
+        var col = mix(mul_col, cb_col, blend);
         var a = iris_tex.a * in_iris;
         if (mat.surf_params2.x > 0.5 && ksox_under.a > 0.005) {
             let out_a = a + ksox_under.a * (1.0 - a);
@@ -319,9 +326,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         var c = mat.base_color;
         if (mat.params.y > 0.5) {
             let tex = textureSample(t_main, s_tex, in.uv);
-            c = vec4<f32>(tex.rgb * mat.base_color.rgb, tex.a * mat.base_color.a);
+            // Some mod eyelash textures (e.g. Katiaunder.png) encode shape only in alpha with black RGB.
+            // If mat.extra2.w > 0.5 (eyeline/eyebrow mask mode) and tex.rgb is near-black, tint with base_color.
+            let is_black_mask = mat.extra2.w > 0.5 && max(tex.r, max(tex.g, tex.b)) < 0.02;
+            let rgb = select(tex.rgb * mat.base_color.rgb, mat.base_color.rgb, is_black_mask);
+            c = vec4<f32>(rgb, tex.a * mat.base_color.a);
         }
-        if (c.a < 0.08) {
+        if (c.a < 0.03) {
             discard;
         }
         return vec4<f32>(apply_lut(c.rgb), c.a);
@@ -507,20 +518,23 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (mat.extra.x > 0.5) {
         let det = textureSample(t_detail, s_tex, in.uv);
         if (kind == 0) {
-            // Shader Forge main_opaque: .g = crease/AO, (1 - .r) = specular mask, .r * _DetailRLineR = AnotherRamp mask, .b = rim mask
-            cloth_ao = 1.0 - det.g;
+            // Shader Forge main_opaque: .g = crease/AO (threshold low weave so lit fabric stays vibrant), (1 - .r) = specular mask, .r * _DetailRLineR = AnotherRamp mask, .b = rim mask
+            let crease_g = smoothstep(0.28, 0.90, det.g);
+            cloth_ao = 1.0 - crease_g * 0.88;
             cloth_spec_mask = 1.0 - det.r;
             ar_mask = det.r * clamp(mat.surf_params2.z, 0.0, 1.0);
             rim_mask = 1.0 - det.b;
-            albedo *= (1.0 - det.g * 0.28);
+            albedo *= (1.0 - det.g * 0.12 - crease_g * 0.18);
         } else if (kind == 1) {
             if (mat.extra2.z < 1.5) {
                 // Face detail mask (cat 400 LineMask: .g eyelid/mouth crease, .b subtle eye shadow; .r unused)
                 let d_pow = clamp(mat.extra2.x, 0.0, 1.0);
                 let line_w = max(det.g * 0.45, det.b * 0.55);
                 albedo = mix(albedo, min(albedo * 0.62, mat.shadow_color.rgb * 0.68), line_w * d_pow);
-                let mouth_seam = clamp((0.88 - lin_to_srgb(tex_color.rgb).r) * 1.8, 0.0, 1.0);
-                albedo *= (1.0 - mouth_seam * 0.35);
+                let face_srgb_r = lin_to_srgb(tex_color.rgb).r;
+                // Only darken the narrow closed-mouth lip seam, not the open mouth interior cavity
+                let mouth_seam = smoothstep(0.45, 0.72, face_srgb_r) * (1.0 - smoothstep(0.76, 0.88, face_srgb_r));
+                albedo *= (1.0 - mouth_seam * 0.25);
             } else {
                 albedo = mix(albedo, min(albedo * 0.62, mat.shadow_color.rgb * 0.70), det.g * 0.45);
             }
@@ -540,7 +554,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
-    var n = normalize(in.world_normal);
+    var n = safe_normalize(in.world_normal);
     if (kind == 0 && mat.extra.z > 0.5) {
         // Auto-detect Unity DXT5nm (R==G==B==Y, A==X) vs standard RGB tangent normal map
         let tn = textureSample(t_overlay, s_tex, in.uv);
@@ -592,12 +606,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let eff_ramp = select(raw_ramp, max(raw_ramp, floor_lit), kind == 0 || kind == 7);
     let eff_albedo = select(albedo, albedo * (1.0 - clamp(mat.surf_params.x, 0.0, 0.85) * 0.45), kind == 0);
     let shadow_col = mix(eff_albedo, base_shadow, shadow_density);
-    var lit = mix(shadow_col, eff_albedo, eff_ramp);
+    // Keep open mouth cavity on face warm dark rose/maroon instead of crushing to pitch black in shadow
+    let mouth_cav_floor = select(0.0, 0.72, kind == 1 && mat.extra2.z < 1.5 && tex_color.r < 0.35);
+    var lit = mix(shadow_col, eff_albedo, max(eff_ramp, mouth_cav_floor));
 
     // Koikatsu rim light, specular, AnotherRamp latex sheen, PBR metallic/smoothness & emission
     let ndotv = max(dot(n, v), 0.0);
     if (kind == 0) {
-        let rim_exp = 2.5 + mat.color4.z * 5.0;
+        let rim_exp = max(2.5 + mat.color4.z * 5.0, 0.1);
         let rim_c = clamp(pow(max(1.0 - ndotv, 1e-5), rim_exp), 0.0, 0.5) * mat.color4.w * scene.outline_color.w * rim_mask * smoothstep(-0.2, 0.5, ndotl);
         lit += mix(albedo, vec3<f32>(0.85, 0.90, 1.0), 0.45) * rim_c;
         let eff_spec_mask = cloth_spec_mask;
@@ -605,10 +621,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let ndoth = max(dot(n, h), 0.0);
         if (mat.color4.x > 0.02 && mat.color4.y > 0.001 && eff_spec_mask > 0.01) {
             let sp = clamp(mat.color4.x, 0.0, 1.0);
-            let lobe = pow(max(ndoth, 1e-5), max(sp * 96.0, 8.0)) * (0.28 + 0.55 * sp);
-            let glint = smoothstep(0.18, 0.75, pow(max(ndoth, 1e-5), max(sp * 256.0, 24.0)));
-            let spec = clamp(lobe + glint * 0.65, 0.0, 1.25) * mat.color4.y * eff_spec_mask * smoothstep(-0.15, 0.35, ndotl);
-            lit += mix(albedo * 1.4, vec3<f32>(1.0), 0.78) * spec;
+            // Matte fabrics/skirts have low _SpecularPower (0.05..0.35); scale specular by sp^2
+            // and gate sharp glints to glossy materials (latex/vinyl/leather, sp > 0.45).
+            let lobe = pow(max(ndoth, 1e-5), max(sp * 96.0, 12.0)) * (sp * sp * 0.42);
+            let glint = smoothstep(0.25, 0.80, pow(max(ndoth, 1e-5), max(sp * 256.0, 32.0))) * smoothstep(0.45, 0.85, sp) * 0.45;
+            let spec = clamp(lobe + glint, 0.0, 0.75) * mat.color4.y * eff_spec_mask * smoothstep(-0.15, 0.35, ndotl);
+            lit += mix(albedo * 1.25, vec3<f32>(1.0), 0.72) * spec;
         }
         var pbr_metal = clamp(mat.surf_params.x, 0.0, 1.0);
         var pbr_smooth = clamp(mat.surf_params.y, 0.0, 1.0);
@@ -642,7 +660,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let hg = textureSample(t_alpha_mask, s_tex, hg_uv).r;
             hair_lit += vec3<f32>(hg * (ramp_val * 0.5 + 0.5) * rim_mask * 0.52);
         }
-        let rim_exp = 1.0 + mat.color4.y * 9.0;
+        let rim_exp = max(1.0 + mat.color4.y * 9.0, 0.1);
         let rim_c = clamp(pow(max(1.0 - ndotv, 1e-5), rim_exp) * 5.0 - 1.5, 0.0, 0.5) * mat.color4.z * scene.outline_color.w * rim_mask * smoothstep(-0.15, 0.6, ndotl);
         hair_lit += mix(albedo, vec3<f32>(0.88, 0.82, 1.0), 0.40) * rim_c;
         let hair_shad_tint = mat.shadow_color.rgb * vec3<f32>(0.54, 0.50, 0.60);

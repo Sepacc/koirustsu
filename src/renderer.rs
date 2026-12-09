@@ -48,11 +48,13 @@ struct GpuDrawItem {
     double_sided: bool,
     transparent_overlay: bool,
     alpha_layer: u8,
+    through_hair: bool,
 }
 
 struct CachedTexture {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+    byte_size: usize,
 }
 
 pub struct CameraState {
@@ -125,7 +127,12 @@ pub struct SceneRenderer {
     sampler: wgpu::Sampler,
     pipeline_cull_back: wgpu::RenderPipeline,
     pipeline_double_sided: wgpu::RenderPipeline,
+    pipeline_hair_cull_back: wgpu::RenderPipeline,
+    pipeline_hair_double_sided: wgpu::RenderPipeline,
     pipeline_alpha_blend: wgpu::RenderPipeline,
+    pipeline_alpha_cull_front: wgpu::RenderPipeline,
+    pipeline_alpha_cull_back: wgpu::RenderPipeline,
+    pipeline_through_hair: wgpu::RenderPipeline,
     pipeline_outline: wgpu::RenderPipeline,
 
     target_size: [u32; 2],
@@ -140,6 +147,7 @@ pub struct SceneRenderer {
     white_tex: CachedTexture,
     cache_dir: PathBuf,
     tex_cache: HashMap<(String, bool), CachedTexture>,
+    tex_cache_bytes: usize,
     draw_items: Vec<GpuDrawItem>,
 }
 
@@ -292,7 +300,9 @@ impl SceneRenderer {
                              fs_entry: &str,
                              cull: Option<wgpu::Face>,
                              blend: Option<wgpu::BlendState>,
-                             depth_write: bool| {
+                             depth_write: bool,
+                             depth_compare: wgpu::CompareFunction,
+                             stencil: wgpu::StencilState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -322,10 +332,10 @@ impl SceneRenderer {
                     conservative: false,
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
+                    format: wgpu::TextureFormat::Depth24PlusStencil8,
                     depth_write_enabled: depth_write,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: wgpu::StencilState::default(),
+                    depth_compare,
+                    stencil,
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState {
@@ -338,6 +348,31 @@ impl SceneRenderer {
             })
         };
 
+        let hair_stencil_face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Replace,
+        };
+        let hair_stencil = wgpu::StencilState {
+            front: hair_stencil_face,
+            back: hair_stencil_face,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+        };
+        let through_hair_stencil_face = wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Equal,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op: wgpu::StencilOperation::Keep,
+        };
+        let through_hair_stencil = wgpu::StencilState {
+            front: through_hair_stencil_face,
+            back: through_hair_stencil_face,
+            read_mask: 0xFF,
+            write_mask: 0x00,
+        };
+
         let pipeline_cull_back = make_pipeline(
             "toon_cull_back",
             "vs_main",
@@ -345,6 +380,8 @@ impl SceneRenderer {
             Some(wgpu::Face::Back),
             Some(wgpu::BlendState::ALPHA_BLENDING),
             true,
+            wgpu::CompareFunction::LessEqual,
+            wgpu::StencilState::default(),
         );
         let pipeline_double_sided = make_pipeline(
             "toon_double_sided",
@@ -353,6 +390,28 @@ impl SceneRenderer {
             None,
             Some(wgpu::BlendState::ALPHA_BLENDING),
             true,
+            wgpu::CompareFunction::LessEqual,
+            wgpu::StencilState::default(),
+        );
+        let pipeline_hair_cull_back = make_pipeline(
+            "toon_hair_cull_back",
+            "vs_main",
+            "fs_main",
+            Some(wgpu::Face::Back),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+            wgpu::CompareFunction::LessEqual,
+            hair_stencil.clone(),
+        );
+        let pipeline_hair_double_sided = make_pipeline(
+            "toon_hair_double_sided",
+            "vs_main",
+            "fs_main",
+            None,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+            wgpu::CompareFunction::LessEqual,
+            hair_stencil,
         );
         let pipeline_alpha_blend = make_pipeline(
             "toon_alpha_blend",
@@ -361,6 +420,38 @@ impl SceneRenderer {
             None,
             Some(wgpu::BlendState::ALPHA_BLENDING),
             false,
+            wgpu::CompareFunction::LessEqual,
+            wgpu::StencilState::default(),
+        );
+        let pipeline_alpha_cull_front = make_pipeline(
+            "toon_alpha_cull_front",
+            "vs_main",
+            "fs_main",
+            Some(wgpu::Face::Front),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+            wgpu::CompareFunction::LessEqual,
+            wgpu::StencilState::default(),
+        );
+        let pipeline_alpha_cull_back = make_pipeline(
+            "toon_alpha_cull_back",
+            "vs_main",
+            "fs_main",
+            Some(wgpu::Face::Back),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+            wgpu::CompareFunction::LessEqual,
+            wgpu::StencilState::default(),
+        );
+        let pipeline_through_hair = make_pipeline(
+            "toon_through_hair",
+            "vs_main",
+            "fs_main",
+            Some(wgpu::Face::Back),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+            wgpu::CompareFunction::Greater,
+            through_hair_stencil,
         );
         let pipeline_outline = make_pipeline(
             "toon_outline",
@@ -369,6 +460,8 @@ impl SceneRenderer {
             Some(wgpu::Face::Front),
             None,
             true,
+            wgpu::CompareFunction::LessEqual,
+            wgpu::StencilState::default(),
         );
 
         let scene_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -446,7 +539,12 @@ impl SceneRenderer {
             sampler,
             pipeline_cull_back,
             pipeline_double_sided,
+            pipeline_hair_cull_back,
+            pipeline_hair_double_sided,
             pipeline_alpha_blend,
+            pipeline_alpha_cull_front,
+            pipeline_alpha_cull_back,
+            pipeline_through_hair,
             pipeline_outline,
             target_size: [0, 0],
             color_tex: None,
@@ -459,6 +557,7 @@ impl SceneRenderer {
             white_tex,
             cache_dir: cache_dir.to_path_buf(),
             tex_cache: HashMap::new(),
+            tex_cache_bytes: 0,
             draw_items: Vec::new(),
         }
     }
@@ -567,7 +666,12 @@ impl SceneRenderer {
             },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        CachedTexture { _texture: tex, view }
+        let byte_size = 32usize * 32 * 32 * 4;
+        CachedTexture {
+            _texture: tex,
+            view,
+            byte_size,
+        }
     }
 
     fn upload_rgba_texture(
@@ -618,7 +722,12 @@ impl SceneRenderer {
             },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        CachedTexture { _texture: tex, view }
+        let byte_size = (width.max(1) as usize) * (height.max(1) as usize) * 4;
+        CachedTexture {
+            _texture: tex,
+            view,
+            byte_size,
+        }
     }
 
     fn resolve_tex_path(&self, path: &str) -> PathBuf {
@@ -657,55 +766,74 @@ impl SceneRenderer {
         buf
     }
 
+    fn collect_submesh_tex_keys(submeshes: &[RenderSubmesh]) -> std::collections::HashSet<(String, bool)> {
+        let mut keys = std::collections::HashSet::new();
+        let mut push_k = |p: &str, srgb: bool| {
+            if !p.is_empty() {
+                keys.insert((p.to_string(), srgb));
+            }
+        };
+        for sm in submeshes {
+            if let Some(p) = &sm.main_tex_path {
+                push_k(p, true);
+            }
+            if let Some(p) = &sm.mask_tex_path {
+                push_k(p, sm.kind == 3 || sm.kind == 1);
+            }
+            if let Some(p) = &sm.detail_tex_path {
+                push_k(p, false);
+            }
+            if let Some(p) = &sm.alpha_mask_path {
+                push_k(p, sm.kind == 1 || sm.kind == 3);
+            }
+            if let Some(p) = &sm.overlay_tex_path {
+                push_k(p, sm.kind == 1);
+            }
+            for p in sm.pat_tex_paths.iter().flatten() {
+                push_k(p, false);
+            }
+            if let Some(p) = &sm.another_ramp_path {
+                push_k(p, sm.kind == 1 || sm.kind == 3);
+            }
+            if let Some(p) = &sm.line_mask_path {
+                push_k(p, sm.kind == 3);
+            }
+        }
+        keys
+    }
+
     pub fn set_meshes(&mut self, submeshes: &[RenderSubmesh]) {
+        let needed_keys = Self::collect_submesh_tex_keys(submeshes);
+        if self.tex_cache_bytes > 256 * 1024 * 1024 || self.tex_cache.len() > 96 {
+            self.tex_cache.retain(|k, _| needed_keys.contains(k));
+            self.tex_cache_bytes = self.tex_cache.values().map(|t| t.byte_size).sum();
+        }
         let mut to_decode: Vec<(String, bool, PathBuf)> = Vec::new();
-        let mut seen: std::collections::HashSet<(String, bool)> = std::collections::HashSet::new();
-        {
-            let tex_cache = &self.tex_cache;
-            let mut queue_tex = |p: &str, srgb: bool| {
-                if p.is_empty() {
-                    return;
-                }
-                let k = (p.to_string(), srgb);
-                if !tex_cache.contains_key(&k) && seen.insert(k.clone()) {
-                    let resolved = self.resolve_tex_path(p);
-                    to_decode.push((p.to_string(), srgb, resolved));
-                }
-            };
-            for sm in submeshes {
-                if let Some(p) = &sm.main_tex_path {
-                    queue_tex(p, true);
-                }
-                if let Some(p) = &sm.mask_tex_path {
-                    queue_tex(p, sm.kind == 3 || sm.kind == 1);
-                }
-                if let Some(p) = &sm.detail_tex_path {
-                    queue_tex(p, false);
-                }
-                if let Some(p) = &sm.alpha_mask_path {
-                    queue_tex(p, sm.kind == 1 || sm.kind == 3);
-                }
-                if let Some(p) = &sm.overlay_tex_path {
-                    queue_tex(p, sm.kind == 1);
-                }
-                for p in sm.pat_tex_paths.iter().flatten() {
-                    queue_tex(p, false);
-                }
-                if let Some(p) = &sm.another_ramp_path {
-                    queue_tex(p, sm.kind == 1 || sm.kind == 3);
-                }
-                if let Some(p) = &sm.line_mask_path {
-                    queue_tex(p, sm.kind == 3);
-                }
+        for (p, srgb) in &needed_keys {
+            let k = (p.clone(), *srgb);
+            if !self.tex_cache.contains_key(&k) {
+                let resolved = self.resolve_tex_path(p);
+                to_decode.push((p.clone(), *srgb, resolved));
             }
         }
         if !to_decode.is_empty() {
+            let max_dim = self.device.limits().max_texture_dimension_2d.max(1024);
+            let decode_one = |resolved: &PathBuf| -> Result<image::RgbaImage, String> {
+                let im = image::open(resolved).map_err(|e| format!("{}: {e}", resolved.display()))?;
+                let (w, h) = (im.width(), im.height());
+                let im = if w > max_dim || h > max_dim {
+                    im.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+                } else {
+                    im
+                };
+                Ok(im.to_rgba8())
+            };
             let decoded: Vec<Vec<(String, bool, Option<image::RgbaImage>, String)>> =
                 if to_decode.len() == 1 {
                     let (p, srgb, resolved) = to_decode.into_iter().next().unwrap();
-                    let r = match image::open(&resolved) {
-                        Ok(im) => (p, srgb, Some(im.to_rgba8()), String::new()),
-                        Err(e) => (p, srgb, None, format!("{}: {e}", resolved.display())),
+                    let r = match decode_one(&resolved) {
+                        Ok(rgba) => (p, srgb, Some(rgba), String::new()),
+                        Err(e) => (p, srgb, None, e),
                     };
                     vec![vec![r]]
                 } else {
@@ -721,9 +849,9 @@ impl SceneRenderer {
                                 scope.spawn(move || {
                                     chunk
                                         .iter()
-                                        .map(|(p, srgb, resolved)| match image::open(resolved) {
-                                            Ok(im) => (p.clone(), *srgb, Some(im.to_rgba8()), String::new()),
-                                            Err(e) => (p.clone(), *srgb, None, format!("{}: {e}", resolved.display())),
+                                        .map(|(p, srgb, resolved)| match decode_one(resolved) {
+                                            Ok(rgba) => (p.clone(), *srgb, Some(rgba), String::new()),
+                                            Err(e) => (p.clone(), *srgb, None, e),
                                         })
                                         .collect::<Vec<_>>()
                                 })
@@ -735,6 +863,7 @@ impl SceneRenderer {
                             .collect()
                     })
                 };
+            let mut uploaded_in_batch = 0usize;
             for batch in decoded {
                 for (path, srgb, rgba_opt, err_msg) in batch {
                     match rgba_opt {
@@ -749,7 +878,12 @@ impl SceneRenderer {
                                 &rgba,
                                 srgb,
                             );
+                            self.tex_cache_bytes += ct.byte_size;
                             self.tex_cache.insert((path, srgb), ct);
+                            uploaded_in_batch += 1;
+                            if uploaded_in_batch % 8 == 0 {
+                                self.queue.submit(std::iter::empty());
+                            }
                         }
                         None => {
                             crate::logger::warn_once(
@@ -1023,6 +1157,7 @@ impl SceneRenderer {
                 double_sided: sm.double_sided,
                 transparent_overlay: sm.transparent_overlay,
                 alpha_layer: sm.alpha_layer,
+                through_hair: sm.through_hair,
             });
         }
         items.sort_by_key(|it| it.alpha_layer);
@@ -1080,7 +1215,7 @@ impl SceneRenderer {
                 mip_level_count: 1,
                 sample_count: MSAA_SAMPLES,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
+                format: wgpu::TextureFormat::Depth24PlusStencil8,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
@@ -1171,13 +1306,17 @@ impl SceneRenderer {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
                     }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
 
             rpass.set_bind_group(0, &self.scene_bind_group, &[]);
+            rpass.set_stencil_reference(1);
 
             if outline_width > 0.00005 && outline_density > 0.01 {
                 rpass.set_pipeline(&self.pipeline_outline);
@@ -1196,7 +1335,13 @@ impl SceneRenderer {
                 if item.transparent_overlay || matches!(item.kind, 3..=8 | 10) {
                     continue;
                 }
-                let pipe = if item.double_sided {
+                let pipe = if item.kind == 2 {
+                    if item.double_sided {
+                        &self.pipeline_hair_double_sided
+                    } else {
+                        &self.pipeline_hair_cull_back
+                    }
+                } else if item.double_sided {
                     &self.pipeline_double_sided
                 } else {
                     &self.pipeline_cull_back
@@ -1208,7 +1353,6 @@ impl SceneRenderer {
                 rpass.draw_indexed(0..item.index_count, 0, 0..1);
             }
 
-            rpass.set_pipeline(&self.pipeline_alpha_blend);
             for item in &self.draw_items {
                 if !item.transparent_overlay && !matches!(item.kind, 3..=8 | 10) {
                     continue;
@@ -1216,10 +1360,83 @@ impl SceneRenderer {
                 rpass.set_bind_group(1, &item.mat_bind_group, &[]);
                 rpass.set_vertex_buffer(0, item.vertex_buffer.slice(..));
                 rpass.set_index_buffer(item.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..item.index_count, 0, 0..1);
+                if item.transparent_overlay && item.kind == 0 {
+                    // 2-pass back-then-front blending for translucent 3D garments (e.g. raincoats)
+                    // prevents front/back quad index-order patchwork artifacts.
+                    rpass.set_pipeline(&self.pipeline_alpha_cull_front);
+                    rpass.draw_indexed(0..item.index_count, 0, 0..1);
+                    rpass.set_pipeline(&self.pipeline_alpha_cull_back);
+                    rpass.draw_indexed(0..item.index_count, 0, 0..1);
+                } else {
+                    rpass.set_pipeline(&self.pipeline_alpha_blend);
+                    rpass.draw_indexed(0..item.index_count, 0, 0..1);
+                }
+            }
+
+            // Show-through-hair pass: draws eyebrows & eyes over front hair pixels (stencil == 1, depth > hair)
+            if self.draw_items.iter().any(|it| it.through_hair) {
+                rpass.set_pipeline(&self.pipeline_through_hair);
+                for pass_kind in [6u32, 3u32, 4u32] {
+                    for item in &self.draw_items {
+                        if !item.through_hair || item.kind != pass_kind {
+                            continue;
+                        }
+                        rpass.set_bind_group(1, &item.mat_bind_group, &[]);
+                        rpass.set_vertex_buffer(0, item.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(item.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..item.index_count, 0, 0..1);
+                    }
+                }
             }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    #[cfg(test)]
+    pub fn ensure_offscreen_for_test(&mut self, width: u32, height: u32) {
+        let w = width.max(64);
+        let h = height.max(64);
+        if self.target_size == [w, h] && self.color_view.is_some() {
+            return;
+        }
+        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let msaa_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_msaa"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let msaa_view = msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24PlusStencil8,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.color_tex = Some(color_tex);
+        self.color_view = Some(color_view);
+        self.msaa_view = Some(msaa_view);
+        self.depth_view = Some(depth_view);
+        self.target_size = [w, h];
     }
 }
