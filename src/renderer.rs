@@ -677,7 +677,417 @@ impl SceneRenderer {
             last_used: 0,
         }
     }
+}
 
+pub(crate) enum DecodedTexture {
+    Rgba8 { width: u32, height: u32, data: Vec<u8> },
+    Bc1 { width: u32, height: u32, data: Vec<u8> },
+    Bc3 { width: u32, height: u32, data: Vec<u8> },
+}
+
+fn flip_bc1_vertical(src: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let bx = (width / 4) as usize;
+    let by = (height / 4) as usize;
+    let row_bytes = bx * 8;
+    let mut out = vec![0u8; by * row_bytes];
+    for y in 0..by {
+        let src_row = &src[(by - 1 - y) * row_bytes..(by - y) * row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..bx {
+            let s = &src_row[x * 8..x * 8 + 8];
+            let d = &mut dst_row[x * 8..x * 8 + 8];
+            d[0..4].copy_from_slice(&s[0..4]);
+            d[4] = s[7];
+            d[5] = s[6];
+            d[6] = s[5];
+            d[7] = s[4];
+        }
+    }
+    out
+}
+
+fn flip_bc3_vertical(src: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let bx = (width / 4) as usize;
+    let by = (height / 4) as usize;
+    let row_bytes = bx * 16;
+    let mut out = vec![0u8; by * row_bytes];
+    for y in 0..by {
+        let src_row = &src[(by - 1 - y) * row_bytes..(by - y) * row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..bx {
+            let s = &src_row[x * 16..x * 16 + 16];
+            let d = &mut dst_row[x * 16..x * 16 + 16];
+            d[0] = s[0];
+            d[1] = s[1];
+            let bits = (s[2] as u64)
+                | ((s[3] as u64) << 8)
+                | ((s[4] as u64) << 16)
+                | ((s[5] as u64) << 24)
+                | ((s[6] as u64) << 32)
+                | ((s[7] as u64) << 40);
+            let r0 = bits & 0xFFF;
+            let r1 = (bits >> 12) & 0xFFF;
+            let r2 = (bits >> 24) & 0xFFF;
+            let r3 = (bits >> 36) & 0xFFF;
+            let flipped = r3 | (r2 << 12) | (r1 << 24) | (r0 << 36);
+            let fb = flipped.to_le_bytes();
+            d[2..8].copy_from_slice(&fb[0..6]);
+            d[8..12].copy_from_slice(&s[8..12]);
+            d[12] = s[15];
+            d[13] = s[14];
+            d[14] = s[13];
+            d[15] = s[12];
+        }
+    }
+    out
+}
+
+#[inline]
+fn rgb565_to_rgba(c: u16) -> [u8; 4] {
+    let r = ((c >> 11) & 0x1F) as u8;
+    let g = ((c >> 5) & 0x3F) as u8;
+    let b = (c & 0x1F) as u8;
+    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255]
+}
+
+fn decode_bc1_to_rgba(src: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let bx = w / 4;
+    let by = h / 4;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..by {
+        for x in 0..bx {
+            let b = &src[(y * bx + x) * 8..][..8];
+            let c0 = u16::from_le_bytes([b[0], b[1]]);
+            let c1 = u16::from_le_bytes([b[2], b[3]]);
+            let p0 = rgb565_to_rgba(c0);
+            let p1 = rgb565_to_rgba(c1);
+            let pal = if c0 > c1 {
+                [
+                    p0,
+                    p1,
+                    [
+                        ((2 * p0[0] as u16 + p1[0] as u16 + 1) / 3) as u8,
+                        ((2 * p0[1] as u16 + p1[1] as u16 + 1) / 3) as u8,
+                        ((2 * p0[2] as u16 + p1[2] as u16 + 1) / 3) as u8,
+                        255,
+                    ],
+                    [
+                        ((p0[0] as u16 + 2 * p1[0] as u16 + 1) / 3) as u8,
+                        ((p0[1] as u16 + 2 * p1[1] as u16 + 1) / 3) as u8,
+                        ((p0[2] as u16 + 2 * p1[2] as u16 + 1) / 3) as u8,
+                        255,
+                    ],
+                ]
+            } else {
+                [
+                    p0,
+                    p1,
+                    [
+                        ((p0[0] as u16 + p1[0] as u16) / 2) as u8,
+                        ((p0[1] as u16 + p1[1] as u16) / 2) as u8,
+                        ((p0[2] as u16 + p1[2] as u16) / 2) as u8,
+                        255,
+                    ],
+                    [0, 0, 0, 0],
+                ]
+            };
+            for py in 0..4 {
+                let row_bits = b[4 + py];
+                let dst_row = ((y * 4 + py) * w + x * 4) * 4;
+                for px in 0..4 {
+                    let ci = ((row_bits >> (px * 2)) & 3) as usize;
+                    out[dst_row + px * 4..dst_row + px * 4 + 4].copy_from_slice(&pal[ci]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decode_bc3_to_rgba(src: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let bx = w / 4;
+    let by = h / 4;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..by {
+        for x in 0..bx {
+            let b = &src[(y * bx + x) * 16..][..16];
+            let a0 = b[0] as u16;
+            let a1 = b[1] as u16;
+            let mut apal = [0u8; 8];
+            apal[0] = a0 as u8;
+            apal[1] = a1 as u8;
+            if a0 > a1 {
+                for i in 1..=6u16 {
+                    apal[(i + 1) as usize] = (((7 - i) * a0 + i * a1 + 3) / 7) as u8;
+                }
+            } else {
+                for i in 1..=4u16 {
+                    apal[(i + 1) as usize] = (((5 - i) * a0 + i * a1 + 2) / 5) as u8;
+                }
+                apal[6] = 0;
+                apal[7] = 255;
+            }
+            let abits = (b[2] as u64)
+                | ((b[3] as u64) << 8)
+                | ((b[4] as u64) << 16)
+                | ((b[5] as u64) << 24)
+                | ((b[6] as u64) << 32)
+                | ((b[7] as u64) << 40);
+            let c0 = u16::from_le_bytes([b[8], b[9]]);
+            let c1 = u16::from_le_bytes([b[10], b[11]]);
+            let p0 = rgb565_to_rgba(c0);
+            let p1 = rgb565_to_rgba(c1);
+            let pal = [
+                p0,
+                p1,
+                [
+                    ((2 * p0[0] as u16 + p1[0] as u16 + 1) / 3) as u8,
+                    ((2 * p0[1] as u16 + p1[1] as u16 + 1) / 3) as u8,
+                    ((2 * p0[2] as u16 + p1[2] as u16 + 1) / 3) as u8,
+                    255,
+                ],
+                [
+                    ((p0[0] as u16 + 2 * p1[0] as u16 + 1) / 3) as u8,
+                    ((p0[1] as u16 + 2 * p1[1] as u16 + 1) / 3) as u8,
+                    ((p0[2] as u16 + 2 * p1[2] as u16 + 1) / 3) as u8,
+                    255,
+                ],
+            ];
+            for py in 0..4 {
+                let row_bits = b[12 + py];
+                let dst_row = ((y * 4 + py) * w + x * 4) * 4;
+                for px in 0..4 {
+                    let ci = ((row_bits >> (px * 2)) & 3) as usize;
+                    let ai = ((abits >> ((py * 4 + px) * 3)) & 7) as usize;
+                    let mut px_rgba = pal[ci];
+                    px_rgba[3] = apal[ai];
+                    out[dst_row + px * 4..dst_row + px * 4 + 4].copy_from_slice(&px_rgba);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decode_ktex(bytes: &[u8], max_dim: u32, supports_bc: bool) -> Result<DecodedTexture, String> {
+    if bytes.len() < 20 || &bytes[0..4] != b"KTEX" {
+        return Err("invalid KTEX header".into());
+    }
+    let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if ver != 1 {
+        return Err(format!("unsupported KTEX version {ver}"));
+    }
+    let fmt = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let width = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let height = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    if width == 0 || height == 0 {
+        return Err("zero KTEX dimensions".into());
+    }
+    let bottom_up = (flags & 1) != 0;
+    let payload = &bytes[20..];
+
+    let resize_rgba_if_needed = |w: u32, h: u32, data: Vec<u8>| -> Result<DecodedTexture, String> {
+        if w > max_dim || h > max_dim {
+            let im = image::RgbaImage::from_raw(w, h, data).ok_or("bad rgba buffer")?;
+            let dyn_im = image::DynamicImage::ImageRgba8(im).resize(
+                max_dim,
+                max_dim,
+                image::imageops::FilterType::Triangle,
+            );
+            let out = dyn_im.into_rgba8();
+            let (nw, nh) = out.dimensions();
+            Ok(DecodedTexture::Rgba8 {
+                width: nw,
+                height: nh,
+                data: out.into_raw(),
+            })
+        } else {
+            Ok(DecodedTexture::Rgba8 {
+                width: w,
+                height: h,
+                data,
+            })
+        }
+    };
+
+    match fmt {
+        1 => {
+            let need = (width / 4) as usize * (height / 4) as usize * 8;
+            if width % 4 != 0 || height % 4 != 0 || payload.len() < need {
+                return Err("truncated KTEX BC1".into());
+            }
+            let bc = if bottom_up {
+                flip_bc1_vertical(&payload[..need], width, height)
+            } else {
+                payload[..need].to_vec()
+            };
+            if supports_bc && width <= max_dim && height <= max_dim {
+                Ok(DecodedTexture::Bc1 {
+                    width,
+                    height,
+                    data: bc,
+                })
+            } else {
+                let rgba = decode_bc1_to_rgba(&bc, width, height);
+                resize_rgba_if_needed(width, height, rgba)
+            }
+        }
+        3 => {
+            let need = (width / 4) as usize * (height / 4) as usize * 16;
+            if width % 4 != 0 || height % 4 != 0 || payload.len() < need {
+                return Err("truncated KTEX BC3".into());
+            }
+            let bc = if bottom_up {
+                flip_bc3_vertical(&payload[..need], width, height)
+            } else {
+                payload[..need].to_vec()
+            };
+            if supports_bc && width <= max_dim && height <= max_dim {
+                Ok(DecodedTexture::Bc3 {
+                    width,
+                    height,
+                    data: bc,
+                })
+            } else {
+                let rgba = decode_bc3_to_rgba(&bc, width, height);
+                resize_rgba_if_needed(width, height, rgba)
+            }
+        }
+        4 => {
+            // RGBA8
+            let w = width as usize;
+            let h = height as usize;
+            let need = w * h * 4;
+            if payload.len() < need {
+                return Err("truncated KTEX RGBA8".into());
+            }
+            let data = if bottom_up {
+                let row_b = w * 4;
+                let mut out = vec![0u8; need];
+                for y in 0..h {
+                    out[y * row_b..(y + 1) * row_b]
+                        .copy_from_slice(&payload[(h - 1 - y) * row_b..(h - y) * row_b]);
+                }
+                out
+            } else {
+                payload[..need].to_vec()
+            };
+            resize_rgba_if_needed(width, height, data)
+        }
+        5 => {
+            // RGB24 -> RGBA8
+            let w = width as usize;
+            let h = height as usize;
+            let need = w * h * 3;
+            if payload.len() < need {
+                return Err("truncated KTEX RGB24".into());
+            }
+            let mut out = vec![255u8; w * h * 4];
+            for y in 0..h {
+                let sy = if bottom_up { h - 1 - y } else { y };
+                let srow = &payload[sy * w * 3..(sy + 1) * w * 3];
+                let drow = &mut out[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    drow[x * 4] = srow[x * 3];
+                    drow[x * 4 + 1] = srow[x * 3 + 1];
+                    drow[x * 4 + 2] = srow[x * 3 + 2];
+                }
+            }
+            resize_rgba_if_needed(width, height, out)
+        }
+        6 => {
+            // ARGB32 -> RGBA8
+            let w = width as usize;
+            let h = height as usize;
+            let need = w * h * 4;
+            if payload.len() < need {
+                return Err("truncated KTEX ARGB32".into());
+            }
+            let mut out = vec![0u8; need];
+            for y in 0..h {
+                let sy = if bottom_up { h - 1 - y } else { y };
+                let srow = &payload[sy * w * 4..(sy + 1) * w * 4];
+                let drow = &mut out[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    drow[x * 4] = srow[x * 4 + 1];
+                    drow[x * 4 + 1] = srow[x * 4 + 2];
+                    drow[x * 4 + 2] = srow[x * 4 + 3];
+                    drow[x * 4 + 3] = srow[x * 4];
+                }
+            }
+            resize_rgba_if_needed(width, height, out)
+        }
+        7 => {
+            // BGRA32 -> RGBA8
+            let w = width as usize;
+            let h = height as usize;
+            let need = w * h * 4;
+            if payload.len() < need {
+                return Err("truncated KTEX BGRA32".into());
+            }
+            let mut out = vec![0u8; need];
+            for y in 0..h {
+                let sy = if bottom_up { h - 1 - y } else { y };
+                let srow = &payload[sy * w * 4..(sy + 1) * w * 4];
+                let drow = &mut out[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    drow[x * 4] = srow[x * 4 + 2];
+                    drow[x * 4 + 1] = srow[x * 4 + 1];
+                    drow[x * 4 + 2] = srow[x * 4];
+                    drow[x * 4 + 3] = srow[x * 4 + 3];
+                }
+            }
+            resize_rgba_if_needed(width, height, out)
+        }
+        8 => {
+            // Alpha8 -> (0, 0, 0, a) matching UnityPy/PIL CONV_TABLE
+            let w = width as usize;
+            let h = height as usize;
+            let need = w * h;
+            if payload.len() < need {
+                return Err("truncated KTEX ALPHA8".into());
+            }
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let sy = if bottom_up { h - 1 - y } else { y };
+                let srow = &payload[sy * w..(sy + 1) * w];
+                let drow = &mut out[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    drow[x * 4 + 3] = srow[x];
+                }
+            }
+            resize_rgba_if_needed(width, height, out)
+        }
+        9 => {
+            // R8 -> (r, 0, 0, 255) matching UnityPy/PIL CONV_TABLE
+            let w = width as usize;
+            let h = height as usize;
+            let need = w * h;
+            if payload.len() < need {
+                return Err("truncated KTEX R8".into());
+            }
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let sy = if bottom_up { h - 1 - y } else { y };
+                let srow = &payload[sy * w..(sy + 1) * w];
+                let drow = &mut out[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    drow[x * 4] = srow[x];
+                    drow[x * 4 + 3] = 255;
+                }
+            }
+            resize_rgba_if_needed(width, height, out)
+        }
+        other => Err(format!("unsupported KTEX format {other}")),
+    }
+}
+
+impl SceneRenderer {
     fn upload_rgba_texture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -732,6 +1142,114 @@ impl SceneRenderer {
             view,
             byte_size,
             last_used: 0,
+        }
+    }
+
+    fn upload_decoded_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        decoded: &DecodedTexture,
+        srgb: bool,
+    ) -> CachedTexture {
+        match decoded {
+            DecodedTexture::Rgba8 { width, height, data } => {
+                Self::upload_rgba_texture(device, queue, label, *width, *height, data, srgb)
+            }
+            DecodedTexture::Bc1 { width, height, data } => {
+                let format = if srgb {
+                    wgpu::TextureFormat::Bc1RgbaUnormSrgb
+                } else {
+                    wgpu::TextureFormat::Bc1RgbaUnorm
+                };
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: *width,
+                        height: *height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some((width / 4) * 8),
+                        rows_per_image: Some(height / 4),
+                    },
+                    wgpu::Extent3d {
+                        width: *width,
+                        height: *height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                CachedTexture {
+                    _texture: tex,
+                    view,
+                    byte_size: data.len(),
+                    last_used: 0,
+                }
+            }
+            DecodedTexture::Bc3 { width, height, data } => {
+                let format = if srgb {
+                    wgpu::TextureFormat::Bc3RgbaUnormSrgb
+                } else {
+                    wgpu::TextureFormat::Bc3RgbaUnorm
+                };
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: *width,
+                        height: *height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some((width / 4) * 16),
+                        rows_per_image: Some(height / 4),
+                    },
+                    wgpu::Extent3d {
+                        width: *width,
+                        height: *height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                CachedTexture {
+                    _texture: tex,
+                    view,
+                    byte_size: data.len(),
+                    last_used: 0,
+                }
+            }
         }
     }
 
@@ -807,15 +1325,28 @@ impl SceneRenderer {
         keys
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_textures_parallel(
         items: Vec<(PathBuf, Vec<(String, bool)>)>,
         max_dim: u32,
-    ) -> Vec<(Vec<(String, bool)>, Result<image::RgbaImage, String>)> {
+    ) -> Vec<(Vec<(String, bool)>, Result<DecodedTexture, String>)> {
+        Self::decode_textures_parallel_bc(items, max_dim, true)
+    }
+
+    pub(crate) fn decode_textures_parallel_bc(
+        items: Vec<(PathBuf, Vec<(String, bool)>)>,
+        max_dim: u32,
+        supports_bc: bool,
+    ) -> Vec<(Vec<(String, bool)>, Result<DecodedTexture, String>)> {
         if items.is_empty() {
             return Vec::new();
         }
-        let decode_one = |resolved: &PathBuf| -> Result<image::RgbaImage, String> {
+        let decode_one = |resolved: &PathBuf| -> Result<DecodedTexture, String> {
             let bytes = std::fs::read(resolved).map_err(|e| format!("{}: {e}", resolved.display()))?;
+            if bytes.len() >= 20 && &bytes[0..4] == b"KTEX" {
+                return decode_ktex(&bytes, max_dim, supports_bc)
+                    .map_err(|e| format!("{}: {e}", resolved.display()));
+            }
             let im = image::load_from_memory(&bytes)
                 .map_err(|e| format!("{}: {e}", resolved.display()))?;
             let (w, h) = (im.width(), im.height());
@@ -825,20 +1356,26 @@ impl SceneRenderer {
                 im
             };
             // `into_rgba8()` moves Rgba8 images with ZERO copy/reallocation!
-            Ok(im.into_rgba8())
+            let rgba = im.into_rgba8();
+            let (rw, rh) = rgba.dimensions();
+            Ok(DecodedTexture::Rgba8 {
+                width: rw,
+                height: rh,
+                data: rgba.into_raw(),
+            })
         };
         if items.len() == 1 {
             let (resolved, keys) = items.into_iter().next().unwrap();
             let res = decode_one(&resolved);
             return vec![(keys, res)];
         }
-        // Pre-order by estimated pixel count (24-byte PNG IHDR) or file size in parallel?
-        // Actually reading PNG IHDR takes 1 syscall; instead, group card_tex (me/ksox often 2K-4K)
-        // and larger filenames first with ZERO main-thread syscalls, then steal dynamically!
+        // Group heavy PNGs (card_tex me/ksox often 2K-4K) first so worker threads stay balanced
         let mut ordered = items;
         ordered.sort_by_key(|(p, _)| {
             let s = p.to_string_lossy();
-            if s.contains("_me_") || s.contains("_ksox_") || s.contains("_kcox_") {
+            if s.ends_with(".ktex") {
+                3u8
+            } else if s.contains("_me_") || s.contains("_ksox_") || s.contains("_kcox_") {
                 0u8
             } else if s.contains("_n.") || s.contains("_md.") || s.contains("_mc.") || s.contains("_t.") {
                 1u8
@@ -897,9 +1434,9 @@ impl SceneRenderer {
             }
         }
 
-        // True LRU eviction: keep up to 512 MiB / 512 textures so card & outfit switches hit GPU cache!
-        const MAX_TEX_CACHE_BYTES: usize = 512 * 1024 * 1024;
-        const MAX_TEX_CACHE_COUNT: usize = 512;
+        // True LRU eviction: keep up to 768 MiB / 1024 textures so card & outfit switches hit GPU cache!
+        const MAX_TEX_CACHE_BYTES: usize = 768 * 1024 * 1024;
+        const MAX_TEX_CACHE_COUNT: usize = 1024;
         if self.tex_cache_bytes > MAX_TEX_CACHE_BYTES || self.tex_cache.len() > MAX_TEX_CACHE_COUNT {
             let mut evict_cands: Vec<((String, bool), u64, usize)> = self
                 .tex_cache
@@ -922,29 +1459,32 @@ impl SceneRenderer {
 
         if !by_resolved.is_empty() {
             let max_dim = self.device.limits().max_texture_dimension_2d.max(1024);
+            let supports_bc = self
+                .device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
             let items: Vec<(PathBuf, Vec<(String, bool)>)> = by_resolved.into_iter().collect();
-            let decoded = Self::decode_textures_parallel(items, max_dim);
-            let mut uploaded_in_batch = 0usize;
+            let decoded = Self::decode_textures_parallel_bc(items, max_dim, supports_bc);
+            let mut staged_bytes = 0usize;
+            const FLUSH_STAGE_BYTES: usize = 96 * 1024 * 1024;
             for (keys, res) in decoded {
                 match res {
-                    Ok(rgba) => {
-                        let (w, h) = rgba.dimensions();
+                    Ok(tex_data) => {
                         for (path, srgb) in keys {
-                            let mut ct = Self::upload_rgba_texture(
+                            let mut ct = Self::upload_decoded_texture(
                                 &self.device,
                                 &self.queue,
                                 &path,
-                                w,
-                                h,
-                                &rgba,
+                                &tex_data,
                                 srgb,
                             );
                             ct.last_used = cur_gen;
+                            staged_bytes += ct.byte_size;
                             self.tex_cache_bytes += ct.byte_size;
                             self.tex_cache.insert((path, srgb), ct);
-                            uploaded_in_batch += 1;
-                            if uploaded_in_batch % 16 == 0 {
+                            if staged_bytes >= FLUSH_STAGE_BYTES {
                                 self.queue.submit(std::iter::empty());
+                                staged_bytes = 0;
                             }
                         }
                     }
@@ -1502,5 +2042,104 @@ impl SceneRenderer {
         self.msaa_view = Some(msaa_view);
         self.depth_view = Some(depth_view);
         self.target_size = [w, h];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ktex_bc1_and_bc3_vertical_flip_is_bit_exact() {
+        let w = 8u32;
+        let h = 8u32;
+        // 2x2 blocks of BC1 (32 bytes) with distinct colors & row patterns
+        let bc1: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let raw_rgba = decode_bc1_to_rgba(&bc1, w, h);
+        let flipped_bc1 = flip_bc1_vertical(&bc1, w, h);
+        let flipped_rgba = decode_bc1_to_rgba(&flipped_bc1, w, h);
+        for y in 0..(h as usize) {
+            let src_row = &raw_rgba[((h as usize) - 1 - y) * (w as usize) * 4..][..(w as usize) * 4];
+            let dst_row = &flipped_rgba[y * (w as usize) * 4..][..(w as usize) * 4];
+            assert_eq!(dst_row, src_row, "BC1 flipped row {y} mismatch");
+        }
+
+        // 2x2 blocks of BC3 (64 bytes) with distinct alpha + color bits
+        let bc3: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(53).wrapping_add(7)).collect();
+        let raw_rgba3 = decode_bc3_to_rgba(&bc3, w, h);
+        let flipped_bc3 = flip_bc3_vertical(&bc3, w, h);
+        let flipped_rgba3 = decode_bc3_to_rgba(&flipped_bc3, w, h);
+        for y in 0..(h as usize) {
+            let src_row = &raw_rgba3[((h as usize) - 1 - y) * (w as usize) * 4..][..(w as usize) * 4];
+            let dst_row = &flipped_rgba3[y * (w as usize) * 4..][..(w as usize) * 4];
+            assert_eq!(dst_row, src_row, "BC3 flipped row {y} mismatch");
+        }
+
+        // Round-trip KTEX header for BC3 with BOTTOM_UP flag
+        let mut ktex = Vec::with_capacity(20 + bc3.len());
+        ktex.extend_from_slice(b"KTEX");
+        ktex.extend_from_slice(&1u16.to_le_bytes());
+        ktex.extend_from_slice(&3u16.to_le_bytes());
+        ktex.extend_from_slice(&1u32.to_le_bytes());
+        ktex.extend_from_slice(&w.to_le_bytes());
+        ktex.extend_from_slice(&h.to_le_bytes());
+        ktex.extend_from_slice(&bc3);
+        match decode_ktex(&ktex, 8192, true).expect("bc3 ktex decode") {
+            DecodedTexture::Bc3 { width, height, data } => {
+                assert_eq!((width, height), (w, h));
+                assert_eq!(data, flipped_bc3);
+            }
+            _ => panic!("expected Bc3"),
+        }
+        match decode_ktex(&ktex, 8192, false).expect("bc3 fallback decode") {
+            DecodedTexture::Rgba8 { width, height, data } => {
+                assert_eq!((width, height), (w, h));
+                assert_eq!(data, flipped_rgba3);
+            }
+            _ => panic!("expected Rgba8 fallback"),
+        }
+    }
+
+    #[test]
+    fn gpu_uploads_ktex_bc1_and_bc3_cleanly() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        })) else {
+            return;
+        };
+        let req_bc = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("bc_test_dev"),
+                required_features: req_bc,
+                required_limits: adapter.limits(),
+                memory_hints: Default::default(),
+            },
+            None,
+        ))
+        .expect("request_device");
+        let supports_bc = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let w = 64u32;
+        let h = 32u32;
+        for (fmt, blk_bytes) in [(1u16, 8usize), (3u16, 16usize)] {
+            let need = (w / 4) as usize * (h / 4) as usize * blk_bytes;
+            let mut ktex = Vec::with_capacity(20 + need);
+            ktex.extend_from_slice(b"KTEX");
+            ktex.extend_from_slice(&1u16.to_le_bytes());
+            ktex.extend_from_slice(&fmt.to_le_bytes());
+            ktex.extend_from_slice(&1u32.to_le_bytes());
+            ktex.extend_from_slice(&w.to_le_bytes());
+            ktex.extend_from_slice(&h.to_le_bytes());
+            ktex.resize(20 + need, 0x5Au8);
+            let dec = decode_ktex(&ktex, 8192, supports_bc).expect("decode_ktex");
+            let ct_srgb = SceneRenderer::upload_decoded_texture(&device, &queue, "t_srgb", &dec, true);
+            let ct_lin = SceneRenderer::upload_decoded_texture(&device, &queue, "t_lin", &dec, false);
+            assert!(ct_srgb.byte_size > 0 && ct_lin.byte_size > 0);
+        }
+        queue.submit(std::iter::empty());
+        device.poll(wgpu::Maintain::Wait);
     }
 }

@@ -22,6 +22,31 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([960.0, 620.0]),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+                eframe::egui_wgpu::WgpuSetupCreateNew {
+                    device_descriptor: std::sync::Arc::new(|adapter| {
+                        let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+                            eframe::wgpu::Limits::downlevel_webgl2_defaults()
+                        } else {
+                            eframe::wgpu::Limits::default()
+                        };
+                        eframe::wgpu::DeviceDescriptor {
+                            label: Some("koirustsu wgpu device"),
+                            required_features: adapter.features()
+                                & eframe::wgpu::Features::TEXTURE_COMPRESSION_BC,
+                            required_limits: eframe::wgpu::Limits {
+                                max_texture_dimension_2d: 8192,
+                                ..base_limits
+                            },
+                            memory_hints: eframe::wgpu::MemoryHints::default(),
+                        }
+                    }),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        },
         ..Default::default()
     };
 

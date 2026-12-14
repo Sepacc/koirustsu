@@ -268,46 +268,131 @@ impl KoikatsuCard {
         let dir = cache_dir.join("card_tex");
         let _ = std::fs::create_dir_all(&dir);
         let h = fast_content_hash64(self.file_path.as_bytes());
+        let total_items = self.me_textures.len()
+            + self.kcox_overlays.len()
+            + self.ksox_overlays.len()
+            + self.ksox_coord_overlays.len();
+
+        enum TexJob<'a> {
+            Me(i32, &'a [u8]),
+            Kcox(usize, &'a str, &'a [u8], bool),
+            Ksox(&'a str, &'a [u8]),
+            KsoxCoord(usize, &'a str, &'a [u8]),
+        }
+        enum TexDone {
+            Me(i32, String),
+            Kcox(usize, String, String, bool),
+            Ksox(String, String),
+            KsoxCoord(usize, String, String),
+        }
+
+        let run_job = |job: &TexJob<'_>| -> TexDone {
+            match *job {
+                TexJob::Me(tid, bytes) => {
+                    let ch = fast_content_hash64(bytes);
+                    let p = dir.join(format!("{h:016x}_{ch:016x}_me_{tid}.png"));
+                    write_cached_bytes_hashed(&p, bytes, &format!("me_tex {tid}"));
+                    TexDone::Me(tid, p.to_string_lossy().into_owned())
+                }
+                TexJob::Kcox(cidx, slot, bytes, is_override) => {
+                    let safe_slot: String = slot
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect();
+                    let ch = fast_content_hash64(bytes);
+                    let p = dir.join(format!("{h:016x}_{ch:016x}_kcox_{cidx}_{safe_slot}.png"));
+                    write_cached_bytes_hashed(&p, bytes, &format!("kcox {cidx}/{slot}"));
+                    TexDone::Kcox(cidx, slot.to_string(), p.to_string_lossy().into_owned(), is_override)
+                }
+                TexJob::Ksox(k, bytes) => {
+                    let safe_k: String = k
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect();
+                    let ch = fast_content_hash64(bytes);
+                    let p = dir.join(format!("{h:016x}_{ch:016x}_ksox_{safe_k}.png"));
+                    write_cached_bytes_hashed(&p, bytes, &format!("ksox {k}"));
+                    TexDone::Ksox(k.to_string(), p.to_string_lossy().into_owned())
+                }
+                TexJob::KsoxCoord(cidx, k, bytes) => {
+                    let safe_k: String = k
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect();
+                    let ch = fast_content_hash64(bytes);
+                    let p = dir.join(format!("{h:016x}_{ch:016x}_ksox_c{cidx}_{safe_k}.png"));
+                    write_cached_bytes_hashed(&p, bytes, &format!("ksox c{cidx}/{k}"));
+                    TexDone::KsoxCoord(cidx, k.to_string(), p.to_string_lossy().into_owned())
+                }
+            }
+        };
+
+        let mut jobs: Vec<TexJob<'_>> = Vec::with_capacity(total_items);
         for (&tid, bytes) in &self.me_textures {
-            let ch = fast_content_hash64(bytes);
-            let p = dir.join(format!("{h:016x}_{ch:016x}_me_{tid}.png"));
-            write_cached_bytes_hashed(&p, bytes, &format!("me_tex {tid}"));
-            out.insert(tid, p.to_string_lossy().into_owned());
+            jobs.push(TexJob::Me(tid, bytes));
         }
         for ((cidx, slot), (bytes, is_override)) in &self.kcox_overlays {
-            let safe_slot: String = slot
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-                .collect();
-            let ch = fast_content_hash64(bytes);
-            let p = dir.join(format!("{h:016x}_{ch:016x}_kcox_{cidx}_{safe_slot}.png"));
-            write_cached_bytes_hashed(&p, bytes, &format!("kcox {cidx}/{slot}"));
-            self.kcox_cached_paths.insert(
-                (*cidx, slot.clone()),
-                (p.to_string_lossy().into_owned(), *is_override),
-            );
+            jobs.push(TexJob::Kcox(*cidx, slot, bytes, *is_override));
         }
         for (k, bytes) in &self.ksox_overlays {
-            let safe_k: String = k
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-                .collect();
-            let ch = fast_content_hash64(bytes);
-            let p = dir.join(format!("{h:016x}_{ch:016x}_ksox_{safe_k}.png"));
-            write_cached_bytes_hashed(&p, bytes, &format!("ksox {k}"));
-            self.ksox_cached_paths
-                .insert(k.clone(), p.to_string_lossy().into_owned());
+            jobs.push(TexJob::Ksox(k, bytes));
         }
         for ((cidx, k), bytes) in &self.ksox_coord_overlays {
-            let safe_k: String = k
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-                .collect();
-            let ch = fast_content_hash64(bytes);
-            let p = dir.join(format!("{h:016x}_{ch:016x}_ksox_c{cidx}_{safe_k}.png"));
-            write_cached_bytes_hashed(&p, bytes, &format!("ksox c{cidx}/{k}"));
-            self.ksox_coord_cached_paths
-                .insert((*cidx, k.clone()), p.to_string_lossy().into_owned());
+            jobs.push(TexJob::KsoxCoord(*cidx, k, bytes));
+        }
+
+        let results: Vec<TexDone> = if jobs.len() >= 4 {
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4)
+                .min(jobs.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let slice = &jobs;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..n_workers)
+                    .map(|_| {
+                        let nr = &next_idx;
+                        let rj = &run_job;
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = nr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= slice.len() {
+                                    break;
+                                }
+                                local.push(rj(&slice[i]));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(jobs.len());
+                for h in handles {
+                    if let Ok(v) = h.join() {
+                        all.extend(v);
+                    }
+                }
+                all
+            })
+        } else {
+            jobs.iter().map(&run_job).collect()
+        };
+
+        for done in results {
+            match done {
+                TexDone::Me(tid, path) => {
+                    out.insert(tid, path);
+                }
+                TexDone::Kcox(cidx, slot, path, is_override) => {
+                    self.kcox_cached_paths.insert((cidx, slot), (path, is_override));
+                }
+                TexDone::Ksox(k, path) => {
+                    self.ksox_cached_paths.insert(k, path);
+                }
+                TexDone::KsoxCoord(cidx, k, path) => {
+                    self.ksox_coord_cached_paths.insert((cidx, k), path);
+                }
+            }
         }
         out
     }

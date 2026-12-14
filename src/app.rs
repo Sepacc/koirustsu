@@ -1057,7 +1057,6 @@ impl KoiRustsuApp {
                     && !c.pushup.bra.get(&self.coord_idx).map(|x| x.enabled).unwrap_or(false);
                 self.card = c;
                 self.active_costume_path = None;
-                self.mesh_dirty = true;
                 self.trigger_backend_extract();
             }
             Err(e) => {
@@ -1127,7 +1126,6 @@ impl KoiRustsuApp {
                 .unwrap_or(false);
         self.active_costume_path = Some(coord.file_path.clone());
         self.db_solver.reset();
-        self.mesh_dirty = true;
         self.trigger_backend_extract();
     }
 
@@ -1138,6 +1136,7 @@ impl KoiRustsuApp {
             self.loaded_coord_idx = self.coord_idx;
             self.loaded_me_tex_paths = self.me_tex_paths.clone();
             self.backend_status = "Procedural (no abdata)".into();
+            self.mesh_dirty = true;
             return;
         }
         self.request_seq += 1;
@@ -1561,7 +1560,6 @@ impl KoiRustsuApp {
                         });
                     if self.coord_idx != prev_coord {
                         self.db_solver.reset();
-                        self.mesh_dirty = true;
                         self.trigger_backend_extract();
                     }
 

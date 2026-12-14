@@ -372,27 +372,60 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     if (kind == 8) {
-        // Koikatsu toon_glasses_lod0: crystal-clear lens interior with Fresnel rim & subtle specular glint
+        // Exact Koikatsu `Shader Forge/toon_glasses_lod0`:
+        //   mat.base_color  = _Color4 (card Color4 + alpha)
+        //   mat.color2      = _Color  (GlassColor, e.g. bright orange on reflective swim goggles)
+        //   mat.extra2      = (_ColorInverse, _ColorSort, _RimPower, _)
+        //   t_main          = _MainTex
+        //   t_another_ramp  = _GlassRamp (present when mat.surf_params2.x > 0.5)
         var tex = vec4<f32>(1.0);
         if (mat.params.y > 0.5) {
             tex = textureSample(t_main, s_tex, in.uv);
         }
-        let n_g = normalize(in.world_normal);
+        var n_g = normalize(in.world_normal);
         let v_g = normalize(scene.camera_pos.xyz - in.world_pos);
+        if (dot(n_g, v_g) < 0.0) {
+            n_g = -n_g;
+        }
         let l_g = normalize(scene.light_dir.xyz);
         let h_g = normalize(l_g + v_g);
-        let ndotv_g = abs(dot(n_g, v_g));
-        let fresnel = pow(max(1.0 - ndotv_g, 1e-5), 2.6);
-        let spec_g = pow(max(abs(dot(n_g, h_g)), 1e-5), 96.0) * 0.60;
-        let edge_tex = clamp((tex.a - 0.35) / 0.65, 0.0, 1.0);
-        let tint = mix(mat.base_color.rgb * tex.rgb, vec3<f32>(0.92, 0.96, 1.0), 0.35 * fresnel + 0.55 * edge_tex);
-        let col_g = tint + vec3<f32>(spec_g);
-        let lens_alpha = clamp(
-            mat.base_color.a * (0.28 + 0.55 * fresnel) * (0.45 + 0.55 * edge_tex) + spec_g * 0.45 + edge_tex * 0.08,
-            0.03,
-            0.68
-        );
-        return vec4<f32>(apply_lut(col_g), lens_alpha);
+        let refl = reflect(-v_g, n_g);
+
+        var ramp_col = vec3<f32>(0.0);
+        if (mat.surf_params2.x > 0.5) {
+            let rh = abs(dot(refl, h_g));
+            let ramp_u = clamp(dot(vec3<f32>(rh), n_g) * 0.5 + 0.5, 0.005, 0.995);
+            ramp_col = textureSample(t_another_ramp, s_tex, vec2<f32>(ramp_u, 0.5)).rgb;
+        }
+
+        let rim_power = clamp(mat.extra2.z, 1.0, 9.0);
+        let ndotv_g = clamp(dot(n_g, v_g), 0.0, 1.0);
+        let fresnel = clamp(pow(max(1.0 - ndotv_g, 1e-5), rim_power) * 2.0 - 1.0, 0.0, 1.0);
+        let spec_g = clamp(abs(dot(n_g, h_g)) * 4.0 - 3.8, 0.0, 1.0);
+
+        let col_inv = clamp(mat.extra2.x, 0.0, 1.0);
+        let col_sort = clamp(mat.extra2.y, 0.0, 1.0);
+        let color4 = mat.base_color.rgb;
+        let alpha4 = clamp(mat.base_color.a, 0.0, 1.0);
+        let glass_color = mat.color2.rgb;
+
+        let diff_col = (glass_color - color4) * (1.0 - col_sort);
+        let base_tint = color4 + diff_col * col_inv;
+        let glass_tint = color4 + diff_col * (1.0 - col_inv);
+
+        let ndotl_abs = abs(dot(n_g, l_g));
+        let sh_rgb = mix(mat.shadow_color.rgb, vec3<f32>(1.0), ndotl_abs);
+
+        let tex_tinted = tex.rgb * base_tint;
+        let base_lit = tex_tinted * sh_rgb;
+
+        let amb_sh = vec3<f32>(0.55, 0.58, 0.64);
+        let refl_sum = ramp_col + vec3<f32>(fresnel + spec_g);
+        let glass_term = refl_sum * glass_tint + fresnel * amb_sh + base_lit;
+
+        let col_g = clamp(glass_term * alpha4 + base_lit, vec3<f32>(0.0), vec3<f32>(1.0));
+        let out_alpha = clamp(tex.a * alpha4, 0.0, 1.0);
+        return vec4<f32>(apply_lut(col_g), out_alpha);
     }
 
     var tex_color = vec4<f32>(1.0);

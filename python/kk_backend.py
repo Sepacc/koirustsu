@@ -6,6 +6,7 @@ and textures from an `abdata` directory for the Rust wgpu 3D viewer.
 """
 
 import argparse
+import bisect
 import csv
 import glob
 import hashlib
@@ -22,6 +23,7 @@ import atexit
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -31,6 +33,425 @@ import msgpack
 UnityPy = None
 MeshHandler = None
 _UNITYPY_LOCK = threading.Lock()
+_UNITYPY_PATCHED = False
+_KTEX_HDR_STRUCT = struct.Struct("<4sHHIII")
+# KTEX format codes (must match Rust renderer.rs):
+# 1=BC1 (DXT1), 3=BC3 (DXT5), 4=RGBA8, 5=RGB24, 6=ARGB32, 7=BGRA32, 8=ALPHA8, 9=R8
+_KTEX_FLAG_BOTTOM_UP = 1
+
+
+class _LazyFSStream:
+    """On-demand LZ4/uncompressed UnityFS block reader with small LRU cache."""
+
+    __slots__ = (
+        "src", "data_start", "blocks_info", "cache_limit", "_cache",
+        "u_starts", "c_starts", "total_size", "_lz4_dec", "_lzma_dec",
+        "_last_start", "_last_end", "_last_blk",
+    )
+
+    def __init__(self, src_reader, data_start: int, blocks_info: list, lz4_dec, lzma_dec, cache_limit: int = 128):
+        self.src = src_reader
+        self.data_start = data_start
+        self.blocks_info = blocks_info
+        self.cache_limit = cache_limit
+        self._cache: OrderedDict[int, bytes] = OrderedDict()
+        self._lz4_dec = lz4_dec
+        self._lzma_dec = lzma_dec
+        self._last_start = -1
+        self._last_end = -1
+        self._last_blk = b""
+        u_starts = []
+        c_starts = []
+        u_off = 0
+        c_off = data_start
+        for b in blocks_info:
+            u_starts.append(u_off)
+            c_starts.append(c_off)
+            u_off += b.uncompressedSize
+            c_off += b.compressedSize
+        self.u_starts = u_starts
+        self.c_starts = c_starts
+        self.total_size = u_off
+
+    def _get_block(self, bi: int) -> bytes:
+        blk = self._cache.get(bi)
+        if blk is not None:
+            self._cache.move_to_end(bi)
+            return blk
+        binfo = self.blocks_info[bi]
+        self.src.Position = self.c_starts[bi]
+        comp_bytes = self.src.read_bytes(binfo.compressedSize)
+        ctype = binfo.flags & 0x3F
+        if ctype == 0:
+            blk = comp_bytes
+        elif ctype in (2, 3):
+            blk = self._lz4_dec(comp_bytes, binfo.uncompressedSize)
+        else:
+            blk = self._lzma_dec(comp_bytes)
+        self._cache[bi] = blk
+        if len(self._cache) > self.cache_limit:
+            self._cache.popitem(last=False)
+        return blk
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        if size <= 0 or offset >= self.total_size:
+            return b""
+        end = offset + size
+        if end > self.total_size:
+            end = self.total_size
+        if self._last_start <= offset and end <= self._last_end:
+            lo = offset - self._last_start
+            return self._last_blk[lo : lo + (end - offset)]
+        bi = bisect.bisect_right(self.u_starts, offset) - 1
+        b_start = self.u_starts[bi]
+        blk = self._get_block(bi)
+        self._last_start = b_start
+        self._last_end = b_start + len(blk)
+        self._last_blk = blk
+        local_off = offset - b_start
+        avail = len(blk) - local_off
+        need = end - offset
+        if avail >= need:
+            return blk[local_off : local_off + need]
+        parts = [blk[local_off:]]
+        pos = offset + avail
+        bi += 1
+        while pos < end and bi < len(self.blocks_info):
+            blk = self._get_block(bi)
+            take = min(len(blk), end - pos)
+            parts.append(blk[:take])
+            pos += take
+            bi += 1
+        return b"".join(parts)
+
+
+class _LazySliceIO:
+    __slots__ = ("fs", "base", "length", "pos")
+
+    def __init__(self, fs: _LazyFSStream, base_offset: int, length: int):
+        self.fs = fs
+        self.base = base_offset
+        self.length = length
+        self.pos = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = self.length - self.pos
+        if size <= 0 or self.pos >= self.length:
+            return b""
+        size = min(size, self.length - self.pos)
+        data = self.fs.read_at(self.base + self.pos, size)
+        self.pos += len(data)
+        return data
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            self.pos = offset
+        elif whence == 1:
+            self.pos += offset
+        elif whence == 2:
+            self.pos = self.length + offset
+        if self.pos < 0:
+            self.pos = 0
+        return self.pos
+
+    def tell(self) -> int:
+        return self.pos
+
+    def close(self):
+        pass
+
+
+class _LazyBlocksMarker:
+    __slots__ = ("fs", "BaseOffset")
+
+    def __init__(self, fs: _LazyFSStream, base_offset: int):
+        self.fs = fs
+        self.BaseOffset = base_offset
+
+
+class _LazyObjectDict(dict):
+    """Dict of path_id -> ObjectReader that instantiates ObjectReaders on demand."""
+
+    __slots__ = ("_sf", "_raw", "_types", "_clz_cache", "_obj_cls", "_materialized")
+
+    def __init__(self, sf, raw_map: dict, types_list: list, clz_enum, obj_cls):
+        super().__init__()
+        self._sf = sf
+        self._raw = raw_map
+        self._types = types_list
+        self._clz_cache = [clz_enum(t.class_id) for t in types_list]
+        self._obj_cls = obj_cls
+        self._materialized = False
+
+    def _make_obj(self, pid: int):
+        rec = self._raw.get(pid)
+        if rec is None:
+            return None
+        bstart, bsize, tid = rec
+        typ = self._types[tid]
+        obj = self._obj_cls(
+            self._sf,
+            self._sf.reader,
+            pid,
+            tid,
+            typ,
+            typ.class_id,
+            self._clz_cache[tid],
+            bstart,
+            bsize,
+            None,
+            None,
+        )
+        dict.__setitem__(self, pid, obj)
+        return obj
+
+    def _materialize_all(self):
+        if not self._materialized:
+            self._materialized = True
+            for pid in self._raw:
+                if not dict.__contains__(self, pid):
+                    self._make_obj(pid)
+
+    def __getitem__(self, pid):
+        if dict.__contains__(self, pid):
+            return dict.__getitem__(self, pid)
+        obj = self._make_obj(pid)
+        if obj is None:
+            raise KeyError(pid)
+        return obj
+
+    def get(self, pid, default=None):
+        if dict.__contains__(self, pid):
+            return dict.__getitem__(self, pid)
+        obj = self._make_obj(pid)
+        return default if obj is None else obj
+
+    def __contains__(self, pid):
+        return pid in self._raw or dict.__contains__(self, pid)
+
+    def __len__(self):
+        return len(self._raw)
+
+    def __iter__(self):
+        return iter(self._raw)
+
+    def keys(self):
+        return self._raw.keys()
+
+    def values(self):
+        self._materialize_all()
+        return dict.values(self)
+
+    def items(self):
+        self._materialize_all()
+        return dict.items(self)
+
+    def iter_by_class_id(self, class_id: int):
+        want_tids = {i for i, t in enumerate(self._types) if t.class_id == class_id}
+        if not want_tids:
+            return
+        for pid, rec in self._raw.items():
+            if rec[2] in want_tids:
+                yield self[pid]
+
+
+def _install_unitypy_fast_patches():
+    """Patch UnityPy for on-demand UnityFS LZ4 block decompression & lazy SerializedFile object tables."""
+    global _UNITYPY_PATCHED
+    if _UNITYPY_PATCHED:
+        return
+    try:
+        import lz4.block as _lz4_block
+        import UnityPy.files.BundleFile
+        import UnityPy.files.File
+        import UnityPy.files.SerializedFile
+        from UnityPy.enums import ArchiveFlags, ArchiveFlagsOld, ClassIDType
+        from UnityPy.files.ObjectReader import ObjectReader
+        from UnityPy.helpers import CompressionHelper, ImportHelper
+        from UnityPy.helpers.ContainerHelper import ContainerHelper
+        from UnityPy.helpers.Tpk import get_common_strings
+        from UnityPy.streams import EndianBinaryReader
+
+        BF_mod = sys.modules["UnityPy.files.BundleFile"]
+        File_mod = sys.modules["UnityPy.files.File"]
+        SF_mod = sys.modules["UnityPy.files.SerializedFile"]
+
+        _orig_read_fs = BF_mod.BundleFile.read_fs
+        _orig_read_files = File_mod.File.read_files
+        _orig_sf_init = SF_mod.SerializedFile.__init__
+
+        def _fast_read_fs(self, reader):
+            saved_pos = reader.Position
+            _size = reader.read_long()
+            compressedSize = reader.read_u_int()
+            uncompressedSize = reader.read_u_int()
+            dataflagsValue = reader.read_u_int()
+            if self.signature != "UnityFS":
+                reader.read_byte()
+            version = self.parse_version()
+            if (
+                version < (2020,)
+                or (version[0] == 2020 and version < (2020, 3, 34))
+                or (version[0] == 2021 and version < (2021, 3, 2))
+                or (version[0] == 2022 and version < (2022, 1, 1))
+            ):
+                self.dataflags = ArchiveFlagsOld(dataflagsValue)
+            else:
+                self.dataflags = ArchiveFlags(dataflagsValue)
+            if self.dataflags & self.dataflags.UsesAssetBundleEncryption:
+                reader.Position = saved_pos
+                return _orig_read_fs(self, reader)
+            if self.version >= 7 or (version[0] == 2019 and version >= (2019, 4, 15)):
+                reader.align_stream(16)
+                self._uses_block_alignment = True
+            start = reader.Position
+            if self.dataflags & ArchiveFlags.BlocksInfoAtTheEnd:
+                reader.Position = reader.Length - compressedSize
+                blocksInfoBytes = reader.read_bytes(compressedSize)
+                reader.Position = start
+            else:
+                blocksInfoBytes = reader.read_bytes(compressedSize)
+            blocksInfoBytes = self.decompress_data(blocksInfoBytes, uncompressedSize, self.dataflags)
+            blocksInfoReader = EndianBinaryReader(blocksInfoBytes, offset=start)
+            blocksInfoReader.read_bytes(16)  # uncompressedDataHash
+            blocksInfoCount = blocksInfoReader.read_int()
+            m_BlocksInfo = [
+                BF_mod.BlockInfo(
+                    blocksInfoReader.read_u_int(),
+                    blocksInfoReader.read_u_int(),
+                    blocksInfoReader.read_u_short(),
+                )
+                for _ in range(blocksInfoCount)
+            ]
+            nodesCount = blocksInfoReader.read_int()
+            m_DirectoryInfo = [
+                BF_mod.DirectoryInfoFS(
+                    blocksInfoReader.read_long(),
+                    blocksInfoReader.read_long(),
+                    blocksInfoReader.read_u_int(),
+                    blocksInfoReader.read_string_to_null(),
+                )
+                for _ in range(nodesCount)
+            ]
+            if m_BlocksInfo:
+                self._block_info_flags = m_BlocksInfo[0].flags
+            if isinstance(self.dataflags, ArchiveFlags) and self.dataflags & ArchiveFlags.BlockInfoNeedPaddingAtStart:
+                reader.align_stream(16)
+
+            total_uncomp = sum(b.uncompressedSize for b in m_BlocksInfo)
+            all_fast_comp = all((b.flags & 0x3F) in (0, 2, 3) for b in m_BlocksInfo)
+            if all_fast_comp and total_uncomp >= 512 * 1024 and len(m_BlocksInfo) >= 4:
+                fs = _LazyFSStream(
+                    reader,
+                    reader.Position,
+                    m_BlocksInfo,
+                    _lz4_block.decompress,
+                    CompressionHelper.decompress_lzma,
+                )
+                return m_DirectoryInfo, _LazyBlocksMarker(fs, blocksInfoReader.real_offset())
+
+            blocksReader = EndianBinaryReader(
+                b"".join(
+                    self.decompress_data(
+                        reader.read_bytes(b.compressedSize),
+                        b.uncompressedSize,
+                        b.flags,
+                        i,
+                    )
+                    for i, b in enumerate(m_BlocksInfo)
+                ),
+                offset=(blocksInfoReader.real_offset()),
+            )
+            return m_DirectoryInfo, blocksReader
+
+        def _fast_read_files(self, reader, files):
+            if isinstance(reader, _LazyBlocksMarker):
+                for node in files:
+                    name = node.path
+                    slice_io = _LazySliceIO(reader.fs, node.offset, node.size)
+                    node_reader = EndianBinaryReader(slice_io, offset=0)
+                    f = ImportHelper.parse_file(node_reader, self, name, is_dependency=self.is_dependency)
+                    if isinstance(f, (EndianBinaryReader, SF_mod.SerializedFile)):
+                        if self.environment:
+                            self.environment.register_cab(name, f)
+                    f.flags = getattr(node, "flags", 0)
+                    self.files[name] = f
+                return
+            return _orig_read_files(self, reader, files)
+
+        def _fast_sf_init(self, reader, parent=None, name=None, **kwargs):
+            pos0 = reader.Position
+            end0 = reader.endian
+            reader.endian = ">"
+            _hdr_meta, _hdr_fsize, hdr_ver, _hdr_doff = reader.read_u_int_array(4)
+            reader.Position = pos0
+            reader.endian = end0
+            if not (17 <= hdr_ver <= 21):
+                return _orig_sf_init(self, reader, parent=parent, name=name, **kwargs)
+
+            File_mod.File.__init__(self, parent=parent, name=name, **kwargs)
+            self.reader = reader
+            self.unity_version = "2.5.0f5"
+            self.target_platform = SF_mod.BuildTarget.UnknownPlatform
+            self._enable_type_tree = True
+            self.types = []
+            self.script_types = []
+            self.externals = []
+            self._cache = {}
+            self.unknown = 0
+            header = SF_mod.SerializedFileHeader(reader)
+            self.header = header
+            header.endian = ">" if reader.read_boolean() else "<"
+            header.reserved = reader.read_bytes(3)
+            reader.endian = header.endian
+            self.set_version(reader.read_string_to_null())
+            self._m_target_platform = reader.read_int()
+            self.target_platform = SF_mod.BuildTarget(self._m_target_platform)
+            self._enable_type_tree = reader.read_boolean()
+            type_count = reader.read_int()
+            self.types = [SF_mod.SerializedType(reader, self, False) for _ in range(type_count)]
+            self.big_id_enabled = 0
+
+            object_count = reader.read_int()
+            reader.align_stream()
+            raw_bytes = reader.read_bytes(object_count * 20)
+            doff = header.data_offset
+            raw_map = {}
+            ab_tids = {i for i, t in enumerate(self.types) if t.class_id == 142}
+            ab_pid = None
+            for pid, bstart, bsize, tid in struct.iter_unpack(f"{header.endian}qIIi", raw_bytes):
+                raw_map[pid] = (bstart + doff, bsize, tid)
+                if ab_pid is None and tid in ab_tids:
+                    ab_pid = pid
+            self.objects = _LazyObjectDict(self, raw_map, self.types, ClassIDType, ObjectReader)
+
+            script_count = reader.read_int()
+            self.script_types = [SF_mod.LocalSerializedObjectIdentifier(header, reader) for _ in range(script_count)]
+            externals_count = reader.read_int()
+            self.externals = [SF_mod.FileIdentifier(header, reader) for _ in range(externals_count)]
+            if header.version >= 20:
+                ref_type_count = reader.read_int()
+                self.ref_types = [SF_mod.SerializedType(reader, self, True) for _ in range(ref_type_count)]
+            if SF_mod.config.SERIALIZED_FILE_PARSE_TYPETREE is False:
+                self._enable_type_tree = False
+            self.userInformation = reader.read_string_to_null()
+
+            if ab_pid is not None:
+                self.assetbundle = self.objects[ab_pid].parse_as_object()
+                self._container = ContainerHelper(self.assetbundle)
+            else:
+                self.assetbundle = None
+                self._container = ContainerHelper([])
+
+        BF_mod.BundleFile.read_fs = _fast_read_fs
+        File_mod.File.read_files = _fast_read_files
+        SF_mod.SerializedFile.__init__ = _fast_sf_init
+        # Pre-warm TPK common strings once so first bundle parse never stalls
+        get_common_strings()
+        _UNITYPY_PATCHED = True
+    except Exception:
+        pass
 
 
 def _ensure_unitypy():
@@ -43,6 +464,7 @@ def _ensure_unitypy():
             from UnityPy.helpers.MeshHelper import MeshHandler as _mh
             UnityPy = _up
             MeshHandler = _mh
+            _install_unitypy_fast_patches()
     return UnityPy
 
 
@@ -72,6 +494,7 @@ _IS_SERVER_PROCESS = False
 _SUB_WORKERS: List[Dict[str, Any]] = []
 _SUB_WORKERS_LOCK = threading.Lock()
 _SUB_WORKERS_STARTED = False
+_BUNDLE_WORKER_AFFINITY: Dict[Tuple[str, str], int] = {}
 # Per-thread UnityPy environments because UnityPy's EndianBinaryReader cursor is not thread-safe.
 _THREAD_ENV_LOCAL = threading.local()
 VANILLA_HIDE_SHORTS_BOT_IDS = {1, 2, 3, 9, 16, 22, 25, 28, 29, 30, 32, 34, 35}
@@ -88,6 +511,7 @@ _USED_MATERIAL_TEX_KEYS = frozenset({
     "_EmissionMap",
     "_HairGloss",
     "_Matcap",
+    "_GlassRamp",
 })
 _STRUCT_VERT_72 = struct.Struct("<10f4I4f")
 _STRUCT_VERT_80 = struct.Struct("<12f4I4f")
@@ -102,6 +526,22 @@ def _get_executor() -> ThreadPoolExecutor:
     return _EXECUTOR
 
 
+def _iter_env_objects_by_class(env, class_id: int, type_name: str):
+    """Iterate objects of a single Unity ClassID without materializing all ObjectReaders in lazy bundles."""
+    for f in env.files.values():
+        sfs = f.files.values() if hasattr(f, "files") else (f,)
+        for sf in sfs:
+            objs = getattr(sf, "objects", None)
+            if not objs:
+                continue
+            if isinstance(objs, _LazyObjectDict):
+                yield from objs.iter_by_class_id(class_id)
+            else:
+                for o in objs.values():
+                    if o.type.name == type_name:
+                        yield o
+
+
 def _get_env_index(env) -> Dict[str, Any]:
     idx = getattr(env, "_kk_env_index", None)
     if idx is not None:
@@ -112,19 +552,26 @@ def _get_env_index(env) -> Dict[str, Any]:
         for f in env.files.values():
             sfs = f.files.values() if hasattr(f, "files") else (f,)
             for sf in sfs:
-                objs = getattr(sf, "objects", None)
-                if not objs:
-                    continue
-                ab_reader = objs.get(1)
-                if ab_reader is None or ab_reader.type.name != "AssetBundle":
-                    ab_reader = None
-                    for o in objs.values():
-                        if o.type.name == "AssetBundle":
-                            ab_reader = o
-                            break
-                if ab_reader is None:
-                    continue
-                ab = ab_reader.read()
+                ab = getattr(sf, "assetbundle", None)
+                if ab is None:
+                    objs = getattr(sf, "objects", None)
+                    if not objs:
+                        continue
+                    ab_reader = objs.get(1)
+                    if ab_reader is None or ab_reader.type.name != "AssetBundle":
+                        ab_reader = None
+                        if isinstance(objs, _LazyObjectDict):
+                            for o in objs.iter_by_class_id(142):
+                                ab_reader = o
+                                break
+                        else:
+                            for o in objs.values():
+                                if o.type.name == "AssetBundle":
+                                    ab_reader = o
+                                    break
+                    if ab_reader is None:
+                        continue
+                    ab = ab_reader.read()
                 for k, info in getattr(ab, "m_Container", ()):
                     pptr = getattr(info, "asset", None)
                     if pptr is None:
@@ -176,18 +623,17 @@ def _find_go_in_env(env, target_name: str):
     if idx["go_exact"] is None:
         ge: Dict[str, Any] = {}
         gl: Dict[str, Any] = {}
-        for obj in env.objects:
-            if obj.type.name == "GameObject":
-                try:
-                    nm = obj.peek_name()
-                    if nm:
-                        if nm not in ge:
-                            ge[nm] = obj
-                        nml = nm.lower()
-                        if nml not in gl:
-                            gl[nml] = obj
-                except Exception:
-                    pass
+        for obj in _iter_env_objects_by_class(env, 1, "GameObject"):
+            try:
+                nm = obj.peek_name()
+                if nm:
+                    if nm not in ge:
+                        ge[nm] = obj
+                    nml = nm.lower()
+                    if nml not in gl:
+                        gl[nml] = obj
+            except Exception:
+                pass
         idx["go_exact"] = ge
         idx["go_lower"] = gl
     hit = idx["go_exact"].get(target_name) or idx["go_lower"].get(tl)
@@ -196,6 +642,133 @@ def _find_go_in_env(env, target_name: str):
             return hit.read()
         except Exception:
             pass
+    return None
+
+
+def _find_cached_tex(tex_dir: Path, tname: str, force_png: bool = False) -> Optional[str]:
+    if not force_png:
+        kp = str(tex_dir / f"{tname}.ktex")
+        if os.path.exists(kp):
+            return kp
+    pp = str(tex_dir / f"{tname}.png")
+    if os.path.exists(pp):
+        return pp
+    return None
+
+
+def _save_ktex_atomic(out_path: Path, fmt_code: int, flags: int, width: int, height: int, payload: bytes) -> Optional[str]:
+    out_str = str(out_path)
+    if os.path.exists(out_str):
+        return out_str
+    ev = None
+    is_owner = False
+    with _TEX_SAVE_LOCK:
+        if os.path.exists(out_str):
+            return out_str
+        ev = _TEX_INFLIGHT.get(out_str)
+        if ev is None:
+            ev = threading.Event()
+            _TEX_INFLIGHT[out_str] = ev
+            is_owner = True
+    if not is_owner:
+        ev.wait(timeout=30.0)
+        return out_str if os.path.exists(out_str) else None
+    try:
+        if os.path.exists(out_str):
+            return out_str
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_name(f"{out_path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.ktex")
+        hdr = _KTEX_HDR_STRUCT.pack(b"KTEX", 1, fmt_code, flags, width, height)
+        with open(tmp_path, "wb") as f:
+            f.write(hdr)
+            f.write(payload)
+        try:
+            os.replace(str(tmp_path), out_str)
+        except OSError:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        return out_str if os.path.exists(out_str) else None
+    except Exception:
+        return None
+    finally:
+        with _TEX_SAVE_LOCK:
+            _TEX_INFLIGHT.pop(out_str, None)
+        ev.set()
+
+
+def _save_texture_ktex(tex, ktex_path: Path) -> Optional[str]:
+    """Save a Unity Texture2D directly to GPU-ready .ktex (BC1/BC3/raw) with zero PIL PNG overhead."""
+    if tex is None:
+        return None
+    ktex_str = str(ktex_path)
+    if os.path.exists(ktex_str):
+        return ktex_str
+    try:
+        w = int(getattr(tex, "m_Width", 0) or 0)
+        h = int(getattr(tex, "m_Height", 0) or 0)
+        if w <= 0 or h <= 0:
+            return None
+        tf = int(getattr(tex, "m_TextureFormat", 0) or 0)
+        platform = int(getattr(getattr(tex, "object_reader", None), "platform", 0) or 0)
+        # Skip Switch (38) & Xbox360 (11) swizzled formats — let UnityPy handle them
+        if platform not in (11, 38):
+            raw = tex.get_image_data()
+            if raw:
+                if tf == 10 and w >= 4 and h >= 4 and (w & 3) == 0 and (h & 3) == 0:
+                    need = (w >> 2) * (h >> 2) * 8
+                    if len(raw) >= need:
+                        return _save_ktex_atomic(ktex_path, 1, _KTEX_FLAG_BOTTOM_UP, w, h, raw[:need])
+                elif tf == 12 and w >= 4 and h >= 4 and (w & 3) == 0 and (h & 3) == 0:
+                    need = (w >> 2) * (h >> 2) * 16
+                    if len(raw) >= need:
+                        return _save_ktex_atomic(ktex_path, 3, _KTEX_FLAG_BOTTOM_UP, w, h, raw[:need])
+                elif tf == 4:  # RGBA32
+                    need = w * h * 4
+                    if len(raw) >= need:
+                        return _save_ktex_atomic(ktex_path, 4, _KTEX_FLAG_BOTTOM_UP, w, h, raw[:need])
+                elif tf == 3:  # RGB24
+                    need = w * h * 3
+                    if len(raw) >= need:
+                        return _save_ktex_atomic(ktex_path, 5, _KTEX_FLAG_BOTTOM_UP, w, h, raw[:need])
+                elif tf == 5:  # ARGB32
+                    need = w * h * 4
+                    if len(raw) >= need:
+                        return _save_ktex_atomic(ktex_path, 6, _KTEX_FLAG_BOTTOM_UP, w, h, raw[:need])
+                elif tf == 14:  # BGRA32
+                    need = w * h * 4
+                    if len(raw) >= need:
+                        return _save_ktex_atomic(ktex_path, 7, _KTEX_FLAG_BOTTOM_UP, w, h, raw[:need])
+                elif tf == 1:  # Alpha8
+                    need = w * h
+                    if len(raw) >= need:
+                        return _save_ktex_atomic(ktex_path, 8, _KTEX_FLAG_BOTTOM_UP, w, h, raw[:need])
+                elif tf == 63:  # R8
+                    need = w * h
+                    if len(raw) >= need:
+                        return _save_ktex_atomic(ktex_path, 9, _KTEX_FLAG_BOTTOM_UP, w, h, raw[:need])
+                elif tf in (28, 29) and w >= 4 and h >= 4 and (w & 3) == 0 and (h & 3) == 0:
+                    # DXT1Crunched / DXT5Crunched -> unpack raw BC1/BC3 directly!
+                    try:
+                        import texture2ddecoder
+                        ver = getattr(getattr(tex, "object_reader", None), "version", (0, 0, 0, 0))
+                        if ver[0] > 2017 or (ver[0] == 2017 and ver[1] >= 3):
+                            unpacked = texture2ddecoder.unpack_unity_crunch(bytes(raw))
+                        else:
+                            unpacked = texture2ddecoder.unpack_crunch(bytes(raw))
+                        fmt_c = 1 if tf == 28 else 3
+                        need = (w >> 2) * (h >> 2) * (8 if tf == 28 else 16)
+                        if len(unpacked) >= need:
+                            return _save_ktex_atomic(ktex_path, fmt_c, _KTEX_FLAG_BOTTOM_UP, w, h, unpacked[:need])
+                    except Exception:
+                        pass
+        # Fallback for exotic formats (BC7, ASTC, ETC2, odd DXT dimensions): decode via UnityPy, store raw RGBA8 .ktex (top-down)
+        im = tex.image
+        if im is not None:
+            if im.mode != "RGBA":
+                im = im.convert("RGBA")
+            return _save_ktex_atomic(ktex_path, 4, 0, im.width, im.height, im.tobytes())
+    except Exception:
+        pass
     return None
 
 
@@ -402,13 +975,21 @@ def ensure_catalog(abdata: Path, cache_dir: Path) -> Dict[str, Any]:
     return data
 
 
-def save_texture_png(tex_obj, out_path: Path, already_read: Any = None) -> Optional[str]:
+def save_texture_png(tex_obj, out_path: Path, already_read: Any = None, force_png: bool = False) -> Optional[str]:
     if tex_obj is None and already_read is None:
         return None
+    if not force_png:
+        ktex_path = out_path.with_suffix(".ktex")
+        if os.path.exists(str(ktex_path)):
+            return str(ktex_path)
     if os.path.exists(str(out_path)):
         return str(out_path)
     try:
         tex = already_read if already_read is not None else tex_obj.read()
+        if not force_png:
+            saved = _save_texture_ktex(tex, out_path.with_suffix(".ktex"))
+            if saved:
+                return saved
         if os.path.exists(str(out_path)):
             return str(out_path)
         return _save_pil_atomic(tex.image, out_path)
@@ -417,12 +998,13 @@ def save_texture_png(tex_obj, out_path: Path, already_read: Any = None) -> Optio
     return None
 
 
-def find_texture_in_env(env, tex_name: str, tex_dir: Path) -> Optional[str]:
+def find_texture_in_env(env, tex_name: str, tex_dir: Path, force_png: bool = False) -> Optional[str]:
     if not tex_name or tex_name == "0":
         return None
+    hit_cached = _find_cached_tex(tex_dir, tex_name, force_png=force_png)
+    if hit_cached:
+        return hit_cached
     out_path = tex_dir / f"{tex_name}.png"
-    if os.path.exists(str(out_path)):
-        return str(out_path)
     idx = _get_env_index(env)
     tex_lower = tex_name.lower()
     pick_reader = idx["c_tex"].get(tex_lower)
@@ -438,18 +1020,17 @@ def find_texture_in_env(env, tex_name: str, tex_dir: Path) -> Optional[str]:
         if idx["tex_exact"] is None:
             te: Dict[str, Any] = {}
             tl: Dict[str, Any] = {}
-            for obj in env.objects:
-                if obj.type.name == "Texture2D":
-                    try:
-                        nm = obj.peek_name()
-                        if nm:
-                            if nm not in te:
-                                te[nm] = obj
-                            nml = nm.lower()
-                            if nml not in tl:
-                                tl[nml] = obj
-                    except Exception:
-                        pass
+            for obj in _iter_env_objects_by_class(env, 28, "Texture2D"):
+                try:
+                    nm = obj.peek_name()
+                    if nm:
+                        if nm not in te:
+                            te[nm] = obj
+                        nml = nm.lower()
+                        if nml not in tl:
+                            tl[nml] = obj
+                except Exception:
+                    pass
             idx["tex_exact"] = te
             idx["tex_lower"] = tl
         hit = idx["tex_exact"].get(tex_name) or idx["tex_lower"].get(tex_lower)
@@ -460,6 +1041,10 @@ def find_texture_in_env(env, tex_name: str, tex_dir: Path) -> Optional[str]:
                 pick = None
     if pick is not None:
         try:
+            if not force_png:
+                saved = _save_texture_ktex(pick, tex_dir / f"{tex_name}.ktex")
+                if saved:
+                    return saved
             return _save_pil_atomic(pick.image, out_path)
         except Exception:
             pass
@@ -567,9 +1152,9 @@ def _read_material_props(
                     except Exception:
                         t_name = None
                     if t_name:
-                        out_p = tex_dir / f"{t_name}.png"
-                        if os.path.exists(str(out_p)):
-                            tex_map[k] = str(out_p)
+                        cached_p = _find_cached_tex(tex_dir, t_name)
+                        if cached_p:
+                            tex_map[k] = cached_p
                             continue
                     t_obj = t_pptr.read()
                     saved = save_texture_png(t_pptr, tex_dir / f"{t_obj.m_Name}.png", already_read=t_obj)
@@ -799,45 +1384,59 @@ def extract_mesh_binary(
 
 def collect_transform_tree_with_mbs(
     root_go,
+    rend_nodes_out: Optional[List[Tuple[Any, Any, str, Any, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[int, int], Dict[int, str], List[Tuple[Any, Any]]]:
     """Single-pass Transform hierarchy walk from root_go.
     Returns (bones, transform PathID -> bone index, transform PathID -> GO name, list of (go, MonoBehaviour PPtr)).
+    Optionally populates `rend_nodes_out` with (go, transform, parent_name, renderer_pptr, mesh_filter_pptr)
+    so mesh extraction avoids walking the 560-bone hierarchy a second time.
     """
     bones: List[Dict[str, Any]] = []
     pid_to_idx: Dict[int, int] = {}
     tr_to_name: Dict[int, str] = {}
     mb_comps: List[Tuple[Any, Any]] = []
 
-    def walk(go, parent_idx: int):
-        t = None
+    def walk(go, parent_idx: int, parent_name: str, known_t=None):
+        t = known_t
+        rend_pptr = None
+        mf_pptr = None
         for comp in getattr(go, "m_Component", []):
             cname = comp.component.type.name
             if cname == "Transform":
-                t = comp.component.read()
+                if t is None:
+                    t = comp.component.read()
             elif cname == "MonoBehaviour":
                 mb_comps.append((go, comp.component))
+            elif rend_nodes_out is not None:
+                if cname in ("SkinnedMeshRenderer", "MeshRenderer"):
+                    rend_pptr = comp.component
+                elif cname == "MeshFilter":
+                    mf_pptr = comp.component
         if t is None:
             return
         idx = len(bones)
         t_pid = t.object_reader.path_id
+        go_name = go.m_Name
         pid_to_idx[t_pid] = idx
-        tr_to_name[t_pid] = go.m_Name
+        tr_to_name[t_pid] = go_name
         bones.append({
-            "name": go.m_Name,
+            "name": go_name,
             "parent": parent_idx,
             "pos": normalize_vec3(t.m_LocalPosition),
             "rot": normalize_quat(t.m_LocalRotation),
             "scale": normalize_vec3(t.m_LocalScale),
         })
+        if rend_nodes_out is not None and rend_pptr is not None:
+            rend_nodes_out.append((go, t, parent_name, rend_pptr, mf_pptr))
         for ch in t.m_Children:
             try:
                 ch_t = ch.read()
                 ch_go = ch_t.m_GameObject.read()
-                walk(ch_go, idx)
+                walk(ch_go, idx, go_name, known_t=ch_t)
             except Exception:
                 pass
 
-    walk(root_go, -1)
+    walk(root_go, -1, "")
     return bones, pid_to_idx, tr_to_name, mb_comps
 
 
@@ -965,6 +1564,7 @@ def extract_gameobject_meshes(
     tr_to_name: Optional[Dict[int, str]] = None,
     rend_group: Optional[Dict[str, int]] = None,
     extra_tex_groups: Optional[Dict[int, Dict[str, Optional[str]]]] = None,
+    precollected_renderers: Optional[List[Tuple[Any, Any, str, Any, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     meshes_out: List[Dict[str, Any]] = []
     # Precompute which texture slots are overridden by ChaListData for each ChaClothesComponent group
@@ -975,112 +1575,130 @@ def extract_gameobject_meshes(
         for g in (2, 3):
             skip_by_grp[g] = g1 | {k for k, v in extra_tex_groups.get(g, {}).items() if v}
 
-    def walk(go, parent_name: str):
-        t = None
+    def _process_renderer(go, t, parent_name: str, renderer, mesh_filter):
+        if renderer is None:
+            return
+        go_lower = go.m_Name.lower()
+        is_lod_low = go_lower.endswith("_low") and "eyeline" not in go_lower
+        if is_lod_low or (allowed_names is not None and go.m_Name not in allowed_names):
+            return
+        m_obj = None
+        if hasattr(renderer, "m_Mesh") and renderer.m_Mesh:
+            try:
+                m_obj = renderer.m_Mesh.read()
+            except Exception:
+                m_obj = None
+        elif mesh_filter is not None and getattr(mesh_filter, "m_Mesh", None):
+            try:
+                m_obj = mesh_filter.m_Mesh.read()
+            except Exception:
+                m_obj = None
+        if m_obj is None:
+            return
+        bone_names: List[str] = []
+        bone_indices: List[int] = []
+        if hasattr(renderer, "m_Bones"):
+            for bp in renderer.m_Bones:
+                if bp:
+                    bpid = bp.path_id
+                    if tr_to_name is not None and bpid in tr_to_name:
+                        bone_names.append(tr_to_name[bpid])
+                        bone_indices.append(
+                            int(pid_to_idx[bpid])
+                            if (pid_to_idx is not None and bpid in pid_to_idx)
+                            else -1
+                        )
+                    else:
+                        try:
+                            b_t = bp.read()
+                            bone_names.append(b_t.m_GameObject.read().m_Name)
+                            bone_indices.append(
+                                int(pid_to_idx[bpid])
+                                if (pid_to_idx is not None and bpid in pid_to_idx)
+                                else -1
+                            )
+                        except Exception:
+                            bone_names.append("")
+                            bone_indices.append(-1)
+                else:
+                    bone_names.append("")
+                    bone_indices.append(-1)
+
+        is_emblem_go = "emblem" in go_lower or "enblem" in go_lower
+        skip_slots = None
+        if not is_emblem_go and skip_by_grp:
+            grp = rend_group.get(go.m_Name, 1) if rend_group else 1
+            skip_slots = skip_by_grp.get(grp)
+
+        mat_entries: List[Tuple[Dict[str, Optional[str]], Dict[str, Any]]] = []
+        for mp in getattr(renderer, "m_Materials", []):
+            if not mp:
+                continue
+            mat_entries.append(_read_material_props(mp, tex_dir, skip_slots=skip_slots))
+        if not mat_entries:
+            mat_entries = [({}, {"name": ""})]
+
+        lp = normalize_vec3(t.m_LocalPosition) if t else [0.0, 0.0, 0.0]
+        lr = normalize_quat(t.m_LocalRotation) if t else [0.0, 0.0, 0.0, 1.0]
+        ls = normalize_vec3(t.m_LocalScale) if t else [1.0, 1.0, 1.0]
+        node_idx = (
+            int(pid_to_idx[t.object_reader.path_id])
+            if (t is not None and pid_to_idx is not None and t.object_reader.path_id in pid_to_idx)
+            else None
+        )
+
+        m_list = extract_mesh_binary(
+            m_obj,
+            bone_names,
+            bin_file,
+            mat_entries,
+            go.m_Name,
+            lp,
+            lr,
+            ls,
+            parent_name,
+            extract_blendshapes=extract_blendshapes,
+            node_idx=node_idx,
+            bone_indices=bone_indices,
+        )
+        cstate = classify_cloth_state(go.m_Name, parent_name)
+        for m_info in m_list:
+            m_info["cloth_state"] = cstate
+            meshes_out.append(m_info)
+
+    if precollected_renderers is not None:
+        for go, t, parent_name, rend_pptr, mf_pptr in precollected_renderers:
+            try:
+                renderer = rend_pptr.read() if rend_pptr is not None else None
+                mesh_filter = mf_pptr.read() if mf_pptr is not None else None
+                _process_renderer(go, t, parent_name, renderer, mesh_filter)
+            except Exception:
+                pass
+        return meshes_out
+
+    def walk(go, parent_name: str, known_t=None):
+        t = known_t
         renderer = None
         mesh_filter = None
         for comp in go.m_Component:
             cname = comp.component.type.name
             if cname == "Transform":
-                t = comp.component.read()
+                if t is None:
+                    t = comp.component.read()
             elif cname in ("SkinnedMeshRenderer", "MeshRenderer"):
                 renderer = comp.component.read()
             elif cname == "MeshFilter":
                 mesh_filter = comp.component.read()
 
         if renderer is not None:
-            m_obj = None
-            if hasattr(renderer, "m_Mesh") and renderer.m_Mesh:
-                try:
-                    m_obj = renderer.m_Mesh.read()
-                except Exception:
-                    m_obj = None
-            elif mesh_filter is not None and getattr(mesh_filter, "m_Mesh", None):
-                try:
-                    m_obj = mesh_filter.m_Mesh.read()
-                except Exception:
-                    m_obj = None
-
-            go_lower = go.m_Name.lower()
-            is_lod_low = go_lower.endswith("_low") and "eyeline" not in go_lower
-            skip = is_lod_low or (allowed_names is not None and go.m_Name not in allowed_names)
-            if m_obj is not None and not skip:
-                bone_names: List[str] = []
-                bone_indices: List[int] = []
-                if hasattr(renderer, "m_Bones"):
-                    for bp in renderer.m_Bones:
-                        if bp:
-                            bpid = bp.path_id
-                            if tr_to_name is not None and bpid in tr_to_name:
-                                bone_names.append(tr_to_name[bpid])
-                                bone_indices.append(
-                                    int(pid_to_idx[bpid])
-                                    if (pid_to_idx is not None and bpid in pid_to_idx)
-                                    else -1
-                                )
-                            else:
-                                try:
-                                    b_t = bp.read()
-                                    bone_names.append(b_t.m_GameObject.read().m_Name)
-                                    bone_indices.append(
-                                        int(pid_to_idx[bpid])
-                                        if (pid_to_idx is not None and bpid in pid_to_idx)
-                                        else -1
-                                    )
-                                except Exception:
-                                    bone_names.append("")
-                                    bone_indices.append(-1)
-                        else:
-                            bone_names.append("")
-                            bone_indices.append(-1)
-
-                is_emblem_go = "emblem" in go_lower or "enblem" in go_lower
-                skip_slots = None
-                if not is_emblem_go and skip_by_grp:
-                    grp = rend_group.get(go.m_Name, 1) if rend_group else 1
-                    skip_slots = skip_by_grp.get(grp)
-
-                mat_entries: List[Tuple[Dict[str, Optional[str]], Dict[str, Any]]] = []
-                for mp in getattr(renderer, "m_Materials", []):
-                    if not mp:
-                        continue
-                    mat_entries.append(_read_material_props(mp, tex_dir, skip_slots=skip_slots))
-                if not mat_entries:
-                    mat_entries = [({}, {"name": ""})]
-
-                lp = normalize_vec3(t.m_LocalPosition) if t else [0.0, 0.0, 0.0]
-                lr = normalize_quat(t.m_LocalRotation) if t else [0.0, 0.0, 0.0, 1.0]
-                ls = normalize_vec3(t.m_LocalScale) if t else [1.0, 1.0, 1.0]
-                node_idx = (
-                    int(pid_to_idx[t.object_reader.path_id])
-                    if (t is not None and pid_to_idx is not None and t.object_reader.path_id in pid_to_idx)
-                    else None
-                )
-
-                m_list = extract_mesh_binary(
-                    m_obj,
-                    bone_names,
-                    bin_file,
-                    mat_entries,
-                    go.m_Name,
-                    lp,
-                    lr,
-                    ls,
-                    parent_name,
-                    extract_blendshapes=extract_blendshapes,
-                    node_idx=node_idx,
-                    bone_indices=bone_indices,
-                )
-                cstate = classify_cloth_state(go.m_Name, parent_name)
-                for m_info in m_list:
-                    m_info["cloth_state"] = cstate
-                    meshes_out.append(m_info)
+            _process_renderer(go, t, parent_name, renderer, mesh_filter)
 
         if t is not None:
             for ch in t.m_Children:
                 try:
-                    ch_go = ch.read().m_GameObject.read()
-                    walk(ch_go, go.m_Name)
+                    ch_t = ch.read()
+                    ch_go = ch_t.m_GameObject.read()
+                    walk(ch_go, go.m_Name, known_t=ch_t)
                 except Exception:
                     pass
 
@@ -1195,21 +1813,21 @@ def ensure_base_female(abdata: Path, cache_dir: Path) -> Dict[str, Any]:
             },
         )
 
-    # Ensure key base textures & Koikatsu ramp textures exist
+    # Ensure key base textures & Koikatsu ramp textures exist (kept as PNG for base_female & LUT/ramp loaders)
     for tname in ("cf_body_00_t", "cf_body_00_mc", "cf_body_00_md", "cf_body_01_mp", "cf_face_00_mp", "Ramp_Bell"):
-        find_texture_in_env(env_body, tname, tex_dir)
+        find_texture_in_env(env_body, tname, tex_dir, force_png=True)
     for tname in ("cf_face_00_t", "cf_face_00_mc", "cf_face_00_md"):
-        find_texture_in_env(env_head, tname, tex_dir)
+        find_texture_in_env(env_head, tname, tex_dir, force_png=True)
     ramp_ab = abdata / "chara" / "mt_ramp_00.unity3d"
     if ramp_ab.exists():
         env_ramp = UnityPy.load(str(ramp_ab))
         for i in range(7):
-            find_texture_in_env(env_ramp, f"gt_ramp_0{i}", tex_dir)
+            find_texture_in_env(env_ramp, f"gt_ramp_0{i}", tex_dir, force_png=True)
 
     sa2 = abdata.parent / "Koikatu_Data" / "sharedassets2.assets"
     if sa2.exists():
         try:
-            find_texture_in_env(UnityPy.load(str(sa2)), "Lut_Amount", tex_dir)
+            find_texture_in_env(UnityPy.load(str(sa2)), "Lut_Amount", tex_dir, force_png=True)
         except Exception:
             pass
 
@@ -1474,6 +2092,56 @@ def _get_mm_base_bytes(mm_base: Optional[Path]) -> Optional[bytes]:
         return None
 
 
+def _get_thread_mm_base_cabs(mm_base: Optional[Path]) -> Dict[str, Any]:
+    if mm_base is None:
+        return {}
+    ps = str(mm_base)
+    cached_ps = getattr(_THREAD_ENV_LOCAL, "mm_base_ps", None)
+    cached_cabs = getattr(_THREAD_ENV_LOCAL, "mm_base_cabs", None)
+    if cached_cabs is not None and cached_ps == ps:
+        return cached_cabs
+    mm_bytes = _get_mm_base_bytes(mm_base)
+    if mm_bytes is None:
+        return {}
+    try:
+        mm_env = UnityPy.load(io.BytesIO(mm_bytes))
+        cabs = dict(mm_env.cabs)
+        _THREAD_ENV_LOCAL.mm_base_env = mm_env  # keep alive
+        _THREAD_ENV_LOCAL.mm_base_cabs = cabs
+        _THREAD_ENV_LOCAL.mm_base_ps = ps
+        return cabs
+    except Exception:
+        return {}
+
+
+def _attach_mm_base_if_needed(env, mm_base: Optional[Path]):
+    """Attach cached mm_base CABs in O(1) only when the bundle actually references external CABs."""
+    if mm_base is None or env is None:
+        return
+    needs_ext = False
+    try:
+        for f in env.files.values():
+            sfs = f.files.values() if hasattr(f, "files") else (f,)
+            for sf in sfs:
+                for ext in getattr(sf, "externals", ()):
+                    ep = getattr(ext, "path", "") or ""
+                    if ep and "unity_builtin_extra" not in ep:
+                        needs_ext = True
+                        break
+                if needs_ext:
+                    break
+            if needs_ext:
+                break
+    except Exception:
+        needs_ext = True
+    if not needs_ext:
+        return
+    cabs = _get_thread_mm_base_cabs(mm_base)
+    for cname, cab_sf in cabs.items():
+        if cname not in env.cabs:
+            env.cabs[cname] = cab_sf
+
+
 def iter_candidate_bundles(
     ab_rel: str,
     abdata: Path,
@@ -1488,13 +2156,12 @@ def iter_candidate_bundles(
     _ensure_unitypy()
     norm = _normalize_ab_rel(ab_rel)
     zip_member = f"abdata/{norm}"
-    mm_bytes = _get_mm_base_bytes(mm_base)
     seen_zips = set()
 
     def _thread_env_cache() -> Dict[Tuple[str, str], Any]:
         cache = getattr(_THREAD_ENV_LOCAL, "env_cache", None)
         if cache is None:
-            cache = {}
+            cache = OrderedDict()
             _THREAD_ENV_LOCAL.env_cache = cache
         return cache
 
@@ -1505,7 +2172,11 @@ def iter_candidate_bundles(
         ckey = (zpath, norm)
         env_cache = _thread_env_cache()
         if ckey in env_cache:
-            return env_cache[ckey]
+            env_cache.move_to_end(ckey)
+            env = env_cache[ckey]
+            if mm_base is not None:
+                _attach_mm_base_if_needed(env, mm_base)
+            return env
         try:
             with _ZIP_LOCK:
                 nset = _ZIP_NAMELIST_CACHE.get(zpath)
@@ -1522,12 +2193,11 @@ def iter_candidate_bundles(
                     return None
                 with zipfile.ZipFile(zpath) as zf:
                     raw = zf.read(zip_member)
-            if mm_bytes is not None:
-                env = UnityPy.load(io.BytesIO(raw), io.BytesIO(mm_bytes))
-            else:
-                env = UnityPy.load(io.BytesIO(raw))
-            if len(env_cache) > 48:
-                env_cache.clear()
+            env = UnityPy.load(io.BytesIO(raw))
+            if mm_base is not None:
+                _attach_mm_base_if_needed(env, mm_base)
+            if len(env_cache) >= 96:
+                env_cache.popitem(last=False)
             env_cache[ckey] = env
             return env
         except Exception:
@@ -1540,14 +2210,17 @@ def iter_candidate_bundles(
             ckey = ("disk", norm)
             env_cache = _thread_env_cache()
             if ckey in env_cache:
-                return env_cache[ckey]
+                env_cache.move_to_end(ckey)
+                env = env_cache[ckey]
+                if mm_base is not None:
+                    _attach_mm_base_if_needed(env, mm_base)
+                return env
             try:
-                if mm_bytes is not None:
-                    env = UnityPy.load(str(disk_path), io.BytesIO(mm_bytes))
-                else:
-                    env = UnityPy.load(str(disk_path))
-                if len(env_cache) > 48:
-                    env_cache.clear()
+                env = UnityPy.load(str(disk_path))
+                if mm_base is not None:
+                    _attach_mm_base_if_needed(env, mm_base)
+                if len(env_cache) >= 96:
+                    env_cache.popitem(last=False)
                 env_cache[ckey] = env
                 return env
             except Exception:
@@ -1764,10 +2437,20 @@ def _plan_part_lookup(
             with open(meta_path, "r", encoding="utf-8") as f:
                 head = f.read(64)
             if f'"version": {want_version}' in head:
-                res = {"key": part_key, "meta": str(meta_path), "bin": str(bin_path), "hide_bot": hide_bot}
-                with _CACHE_LOCK:
-                    _PART_RESULT_CACHE[ckey] = res
-                return ("hit", res)
+                stale_glass = False
+                if cat_no >= 120:
+                    try:
+                        with open(meta_path, "r", encoding="utf-8") as fg:
+                            raw_meta = fg.read()
+                        if "toon_glasses" in raw_meta and '"_GlassRamp"' not in raw_meta:
+                            stale_glass = True
+                    except Exception:
+                        pass
+                if not stale_glass:
+                    res = {"key": part_key, "meta": str(meta_path), "bin": str(bin_path), "hide_bot": hide_bot}
+                    with _CACHE_LOCK:
+                        _PART_RESULT_CACHE[ckey] = res
+                    return ("hit", res)
         except Exception:
             pass
 
@@ -1933,9 +2616,9 @@ def _extract_planned_part(
             # Some third-party mod CSVs omit a column header, shifting an .unity3d bundle name or flag into a texture column.
             if tname.lower().endswith(".unity3d") or (tname.isdigit() and tab and tab.lower().endswith(".unity3d")):
                 continue
-            out_tex_p = tex_dir / f"{tname}.png"
-            if os.path.exists(str(out_tex_p)):
-                extra_tex_groups[grp_idx][slot_name] = str(out_tex_p)
+            cached_t = _find_cached_tex(tex_dir, tname)
+            if cached_t:
+                extra_tex_groups[grp_idx][slot_name] = cached_t
                 continue
             search_env = env if (not tab or tab == "0" or tab == main_ab) else load_unitypy_bundle(tab, abdata, mod_catalog, primary_zip=primary_zip)
             found = find_texture_in_env(search_env, tname, tex_dir) if search_env is not None else None
@@ -1946,7 +2629,8 @@ def _extract_planned_part(
             else:
                 _warn(f"missing_part_tex {tag} {slot_name}={tname} ab={tab or main_ab}")
 
-    part_bones, pid_to_idx, tr_to_name, mb_comps = collect_transform_tree_with_mbs(target_go)
+    rend_nodes: List[Tuple[Any, Any, str, Any, Any]] = []
+    part_bones, pid_to_idx, tr_to_name, mb_comps = collect_transform_tree_with_mbs(target_go, rend_nodes_out=rend_nodes)
     hair_length_targets: List[Dict[str, Any]] = []
     if cat_no in (101, 102, 103, 104):
         for _go, comp_pptr in mb_comps:
@@ -1982,6 +2666,7 @@ def _extract_planned_part(
             tr_to_name=tr_to_name,
             rend_group=rend_group,
             extra_tex_groups=extra_tex_groups,
+            precollected_renderers=rend_nodes,
         )
     if len(meshes) == 0 and (item_id > 0 or mod_ref is not None):
         _warn(f"empty_part_meshes {tag} cat={cat_no} id={item_id} go={main_data}")
@@ -2005,9 +2690,9 @@ def _extract_planned_part(
     oim_ab = row.get("OverInnerMaskAB", "0")
     oim_name = row.get("OverInnerMask", "0")
     if oim_ab and oim_ab != "0" and oim_name and oim_name != "0":
-        oim_out = tex_dir / f"{oim_name}.png"
-        if os.path.exists(str(oim_out)):
-            over_inner_mask = str(oim_out)
+        cached_oim = _find_cached_tex(tex_dir, oim_name)
+        if cached_oim:
+            over_inner_mask = cached_oim
         else:
             for oim_env in iter_candidate_bundles(oim_ab, abdata, mod_catalog, primary_zip=primary_zip):
                 found_oim = find_texture_in_env(oim_env, oim_name, tex_dir)
@@ -2019,9 +2704,9 @@ def _extract_planned_part(
     obm_ab = row.get("OverBraMaskAB", "0")
     obm_name = row.get("OverBraMask", "0")
     if obm_name and obm_name != "0":
-        obm_out = tex_dir / f"{obm_name}.png"
-        if os.path.exists(str(obm_out)):
-            over_bra_mask = str(obm_out)
+        cached_obm = _find_cached_tex(tex_dir, obm_name)
+        if cached_obm:
+            over_bra_mask = cached_obm
         else:
             eff_obm_ab = obm_ab if (obm_ab and obm_ab != "0") else main_ab
             if eff_obm_ab and eff_obm_ab != "0":
@@ -2210,12 +2895,11 @@ def _plan_texture_lookup(
         if (eff_mid and primary_zip)
         else (cache_dir / "textures")
     )
-    out_path = tex_dir / f"{tname}.png"
-    if os.path.exists(str(out_path)):
-        res_p = str(out_path)
+    cached_p = _find_cached_tex(tex_dir, tname)
+    if cached_p:
         with _CACHE_LOCK:
-            _TEX_ITEM_CACHE[tcache_key] = res_p
-        return ("hit", res_p)
+            _TEX_ITEM_CACHE[tcache_key] = cached_p
+        return ("hit", cached_p)
     return (
         "extract",
         {
@@ -2245,12 +2929,11 @@ def _extract_planned_texture(
     tex_col = plan["tex_col"]
     tag = plan["tag"]
 
-    out_path = tex_dir / f"{tname}.png"
-    if os.path.exists(str(out_path)):
-        res_p = str(out_path)
+    cached_p = _find_cached_tex(tex_dir, tname)
+    if cached_p:
         with _CACHE_LOCK:
-            _TEX_ITEM_CACHE[tcache_key] = res_p
-        return res_p
+            _TEX_ITEM_CACHE[tcache_key] = cached_p
+        return cached_p
     for env in iter_candidate_bundles(ab_rel, abdata, mod_catalog, primary_zip=primary_zip):
         found = find_texture_in_env(env, tname, tex_dir)
         if found:
@@ -2339,8 +3022,6 @@ def extract_uncensor_body(
 
     main_tex_name = entry.get("main_tex") or "cf_body_00_t"
     mask_tex_name = entry.get("color_mask") or "cf_body_00_mc"
-    tex_t_path = tex_dir / f"{main_tex_name}.png"
-    tex_mc_path = tex_dir / f"{mask_tex_name}.png"
 
     if meta_path.exists() and bin_path.exists():
         try:
@@ -2349,8 +3030,8 @@ def extract_uncensor_body(
             if '"version": 3' in head:
                 return (
                     {"key": "body_uncensor", "meta": str(meta_path), "bin": str(bin_path), "hide_bot": False},
-                    str(tex_t_path) if tex_t_path.exists() else None,
-                    str(tex_mc_path) if tex_mc_path.exists() else None,
+                    _find_cached_tex(tex_dir, main_tex_name),
+                    _find_cached_tex(tex_dir, mask_tex_name),
                 )
         except Exception:
             pass
@@ -2370,13 +3051,12 @@ def extract_uncensor_body(
 
     _ensure_unitypy()
     mm_base = abdata / "chara" / "mm_base.unity3d"
-    env_only = UnityPy.load(io.BytesIO(raw))
+    env = UnityPy.load(io.BytesIO(raw))
     # Extract isolated body_t & body_mc strictly from the uncensor bundle itself (never mm_base!)
-    found_t = find_texture_in_env(env_only, main_tex_name, tex_dir)
-    found_mc = find_texture_in_env(env_only, mask_tex_name, tex_dir)
+    found_t = find_texture_in_env(env, main_tex_name, tex_dir)
+    found_mc = find_texture_in_env(env, mask_tex_name, tex_dir)
 
-    mm_bytes = _get_mm_base_bytes(mm_base)
-    env = UnityPy.load(io.BytesIO(raw), io.BytesIO(mm_bytes)) if mm_bytes is not None else env_only
+    _attach_mm_base_if_needed(env, mm_base)
     asset_name = entry.get("asset") or "p_cf_body_00"
     body_root = _find_go_in_env(env, asset_name)
     if body_root is None:
@@ -2423,8 +3103,8 @@ def extract_uncensor_body(
 
     return (
         {"key": "body_uncensor", "meta": str(meta_path), "bin": str(bin_path), "hide_bot": False},
-        found_t or (str(tex_t_path) if tex_t_path.exists() else None),
-        found_mc or (str(tex_mc_path) if tex_mc_path.exists() else None),
+        found_t or _find_cached_tex(tex_dir, main_tex_name),
+        found_mc or _find_cached_tex(tex_dir, mask_tex_name),
     )
 
 
@@ -2448,7 +3128,7 @@ def _shutdown_sub_workers():
 atexit.register(_shutdown_sub_workers)
 
 
-def _start_sub_workers(abdata: Path, cache_dir: Path, count: int = 3):
+def _start_sub_workers(abdata: Path, cache_dir: Path, count: int = 4):
     global _SUB_WORKERS_STARTED
     if not _IS_SERVER_PROCESS:
         return
@@ -2460,9 +3140,10 @@ def _start_sub_workers(abdata: Path, cache_dir: Path, count: int = 3):
         creation_flags = 0x08000000 if os.name == "nt" else 0
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
-        for _ in range(count):
+        for wid in range(count):
             ready_ev = threading.Event()
             w: Dict[str, Any] = {
+                "id": wid,
                 "proc": None,
                 "ready_ev": ready_ev,
                 "alive": False,
@@ -2749,9 +3430,9 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
             return (None, None, None), f"uncensor_error: {e}"
 
     if need_parallel:
-        # Sort larger groups first (Longest Processing Time first scheduling)
-        sorted_groups = sorted(bundle_groups.values(), key=len, reverse=True)
-        use_mp = _IS_SERVER_PROCESS and (len(sorted_groups) >= 2 or UnityPy is None)
+        # Sort larger groups first (Longest Processing Time first scheduling), keeping bundle_key for worker affinity
+        sorted_items = sorted(bundle_groups.items(), key=lambda kv: len(kv[1]), reverse=True)
+        use_mp = _IS_SERVER_PROCESS
         if use_mp:
             _start_sub_workers(abdata, cache_dir)
             with _SUB_WORKERS_LOCK:
@@ -2760,23 +3441,36 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
             workers_snap = []
 
         if workers_snap:
-            # Build unified work queue: uncensor task (if not cached) + all bundle groups
-            # Server thread + N child worker threads steal tasks dynamically so NO process sits idle!
-            tasks: List[Tuple[str, Any]] = [("uncensor", unc_req_guid)]
-            for g in sorted_groups:
-                tasks.append(("group", g))
+            alive_ids = {w["id"] for w in workers_snap}
+            # Per-worker affinity queues so big bundles (co_top_00, co_bot_00, zipmods) stay hot in ONE worker's RAM!
+            aff_queues: Dict[int, List[Tuple[str, Any, Any]]] = {w["id"]: [] for w in workers_snap}
+            shared_tasks: List[Tuple[str, Any, Any]] = [("uncensor", None, unc_req_guid)]
+            for bkey, grp in sorted_items:
+                pref_wid = _BUNDLE_WORKER_AFFINITY.get(bkey)
+                if pref_wid is not None and pref_wid in alive_ids:
+                    aff_queues[pref_wid].append(("group", bkey, grp))
+                else:
+                    shared_tasks.append(("group", bkey, grp))
             q_idx = [0]
             q_lock = threading.Lock()
             res_lock = threading.Lock()
             u_result: List[Any] = [(None, None, None), None]
 
-            def _next_task():
+            def _next_task(wid: Optional[int]):
                 with q_lock:
-                    if q_idx[0] >= len(tasks):
-                        return None
-                    t = tasks[q_idx[0]]
-                    q_idx[0] += 1
-                    return t
+                    if wid is not None:
+                        aq = aff_queues.get(wid)
+                        if aq:
+                            return aq.pop(0)
+                    if q_idx[0] < len(shared_tasks):
+                        t = shared_tasks[q_idx[0]]
+                        q_idx[0] += 1
+                        return t
+                    # Work-steal from another worker's affinity queue only if it still has >1 item left
+                    for other_id, aq in aff_queues.items():
+                        if len(aq) > 1:
+                            return aq.pop()
+                    return None
 
             def _apply_group_res(gparts, gtexs, gw):
                 with res_lock:
@@ -2797,10 +3491,10 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
             def _local_stealer():
                 _ensure_unitypy()
                 while True:
-                    t = _next_task()
+                    t = _next_task(None)
                     if t is None:
                         break
-                    tkind, tdata = t
+                    tkind, _bkey, tdata = t
                     if tkind == "uncensor":
                         r_val, r_err = _run_uncensor_local()
                         with res_lock:
@@ -2811,15 +3505,15 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
                         _apply_group_res(gp, gt, gw)
 
             def _remote_stealer(w_rec):
-                # Wait for worker ready before stealing so we don't starve local thread if worker is still booting
-                w_rec["ready_ev"].wait(timeout=15.0)
+                w_rec["ready_ev"].wait(timeout=20.0)
                 if not w_rec.get("alive"):
                     return
+                wid = w_rec["id"]
                 while True:
-                    t = _next_task()
+                    t = _next_task(wid)
                     if t is None:
                         break
-                    tkind, tdata = t
+                    tkind, bkey, tdata = t
                     if tkind == "uncensor":
                         resp = _worker_call_group(w_rec, {"action": "uncensor", "guid": tdata})
                         if resp is not None and resp.get("ok"):
@@ -2827,7 +3521,6 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
                                 u_result[0] = (resp.get("part"), resp.get("tex_t"), resp.get("tex_mc"))
                                 u_result[1] = resp.get("error")
                         else:
-                            # Fallback locally if worker died
                             _ensure_unitypy()
                             r_val, r_err = _run_uncensor_local()
                             with res_lock:
@@ -2860,6 +3553,8 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
                                 tkey_by_slot[targets[0]] = plan["tcache_key"]
                         resp = _worker_call_group(w_rec, {"action": "bundle_group", "parts": part_rpcs, "texs": tex_rpcs})
                         if resp is not None and resp.get("ok"):
+                            if bkey is not None:
+                                _BUNDLE_WORKER_AFFINITY[bkey] = wid
                             gp = [(it["slots"], it["res"], ckey_by_slot.get(it["slots"][0])) for it in resp.get("parts", [])]
                             gt = [(it["keys"], it["path"], tkey_by_slot.get(it["keys"][0])) for it in resp.get("texs", [])]
                             _apply_group_res(gp, gt, resp.get("warnings", []))
@@ -2869,8 +3564,8 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
                             _apply_group_res(gp, gt, gw)
                             return
 
-            has_ready_worker = any(w["ready_ev"].is_set() for w in workers_snap)
-            use_local = not (UnityPy is None and has_ready_worker and len(tasks) <= len(workers_snap) + 1)
+            # Never stall the server process on a 3-second `import UnityPy` while sub-workers are alive!
+            use_local = UnityPy is not None and len(sorted_items) > len(workers_snap)
             threads = [threading.Thread(target=_local_stealer)] if use_local else []
             for w_rec in workers_snap:
                 threads.append(threading.Thread(target=_remote_stealer, args=(w_rec,)))
@@ -2878,6 +3573,22 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
                 th.start()
             for th in threads:
                 th.join()
+            # Drain any leftover affinity items if a worker died mid-batch
+            leftover = []
+            for aq in aff_queues.values():
+                leftover.extend(aq)
+            while q_idx[0] < len(shared_tasks):
+                leftover.append(shared_tasks[q_idx[0]])
+                q_idx[0] += 1
+            if leftover:
+                _ensure_unitypy()
+                for tkind, _bkey, tdata in leftover:
+                    if tkind == "uncensor":
+                        r_val, r_err = _run_uncensor_local()
+                        u_result[0], u_result[1] = r_val, r_err
+                    else:
+                        gp, gt, gw = _run_bundle_group_local(tdata)
+                        _apply_group_res(gp, gt, gw)
             (u_part, u_tex_t, u_tex_mc), u_err = u_result[0], u_result[1]
             if u_err:
                 warnings.append(u_err)
@@ -2885,7 +3596,7 @@ def handle_extract_card(abdata: Path, cache_dir: Path, req: Dict[str, Any]) -> D
             _ensure_unitypy()
             ex = _get_executor()
             unc_fut = ex.submit(_run_uncensor_local)
-            group_futs = [ex.submit(_run_bundle_group_local, g) for g in sorted_groups]
+            group_futs = [ex.submit(_run_bundle_group_local, g) for _bk, g in sorted_items]
             for fut in group_futs:
                 gparts, gtexs, gw = fut.result()
                 warnings.extend(gw)
@@ -3580,14 +4291,13 @@ def _extract_part_anim_clip(env, part_bones: List[Dict[str, Any]], part_key: str
     clips = idx["anim_clips"]
     if clips is None:
         clips = []
-        for o in env.objects:
-            if o.type.name == "AnimationClip":
-                try:
-                    rd = o.read()
-                    nm = getattr(rd, "m_Name", "") or ""
-                    clips.append((nm, rd))
-                except Exception:
-                    pass
+        for o in _iter_env_objects_by_class(env, 74, "AnimationClip"):
+            try:
+                rd = o.read()
+                nm = getattr(rd, "m_Name", "") or ""
+                clips.append((nm, rd))
+            except Exception:
+                pass
         clips.sort(key=lambda pair: (1 if ("test" in pair[0].lower() or "color" in pair[0].lower()) else 0, pair[0]))
         idx["anim_clips"] = clips
     if not clips:

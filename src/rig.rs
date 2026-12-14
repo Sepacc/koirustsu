@@ -1733,6 +1733,104 @@ impl RigAssets {
         }
     }
 
+    /// Exact `ShapeBodyInfoFemale.DstName` destination bones owned by Koikatsu's body proportion
+    /// sliders (`ShapeBodyInfoFemale::Update()` in `LateUpdate`). AnimationClip tracks must not
+    /// overwrite these bones, whereas corrective deformation bones (`cf_d_kneeF_*`, `cf_s_kneeB_*`,
+    /// `cf_s_elbo_*`, `cf_s_elboback_*`, `cf_s_leg_*`, `cf_d_siri_*`, `cf_d_sirihit_*`, twist
+    /// bones `cf_d_arm01..03_*` / `cf_d_forearm02_*` / `cf_d_wrist_*` / `cf_d_thigh01..03_*` /
+    /// `cf_d_leg02..03_*`, etc.) are NOT in `DstName` and are driven directly by animations.
+    fn is_body_shape_dst_bone(name: &str) -> bool {
+        matches!(
+            name,
+            "cf_n_height"
+                | "cf_s_hand_L"
+                | "cf_s_hand_R"
+                | "cf_s_head"
+                | "cf_s_neck"
+                | "cf_s_spine01"
+                | "cf_s_spine02"
+                | "cf_s_spine03"
+                | "cf_s_shoulder02_L"
+                | "cf_s_shoulder02_R"
+                | "cf_s_arm01_L"
+                | "cf_s_arm01_R"
+                | "cf_s_arm02_L"
+                | "cf_s_arm02_R"
+                | "cf_s_arm03_L"
+                | "cf_s_arm03_R"
+                | "cf_s_forearm01_L"
+                | "cf_s_forearm01_R"
+                | "cf_s_forearm02_L"
+                | "cf_s_forearm02_R"
+                | "cf_s_wrist_L"
+                | "cf_s_wrist_R"
+                | "cf_s_waist01"
+                | "cf_s_waist02"
+                | "cf_s_siri_L"
+                | "cf_s_siri_R"
+                | "cf_s_thigh01_L"
+                | "cf_s_thigh01_R"
+                | "cf_s_thigh02_L"
+                | "cf_s_thigh02_R"
+                | "cf_s_thigh03_L"
+                | "cf_s_thigh03_R"
+                | "cf_s_leg01_L"
+                | "cf_s_leg01_R"
+                | "cf_s_leg02_L"
+                | "cf_s_leg02_R"
+                | "cf_s_leg03_L"
+                | "cf_s_leg03_R"
+                | "cf_d_kokan"
+                | "cf_s_bust00_L"
+                | "cf_s_bust00_R"
+                | "cf_d_bust01_L"
+                | "cf_d_bust01_R"
+                | "cf_d_bust02_L"
+                | "cf_d_bust02_R"
+                | "cf_d_bust03_L"
+                | "cf_d_bust03_R"
+                | "cf_s_bust01_L"
+                | "cf_s_bust01_R"
+                | "cf_s_bust02_L"
+                | "cf_s_bust02_R"
+                | "cf_s_bust03_L"
+                | "cf_s_bust03_R"
+                | "cf_d_bnip01_L"
+                | "cf_d_bnip01_R"
+                | "cf_s_bnip01_L"
+                | "cf_s_bnip01_R"
+                | "cf_s_bnip015_L"
+                | "cf_s_bnip015_R"
+                | "cf_s_bnip02_L"
+                | "cf_s_bnip02_R"
+                | "cf_s_bnip025_L"
+                | "cf_s_bnip025_R"
+                | "cf_s_bnipacc_L"
+                | "cf_s_bnipacc_R"
+                | "cf_hit_bust02_L"
+                | "cf_hit_bust02_R"
+                | "cf_hit_siri_L"
+                | "cf_hit_siri_R"
+                | "cf_hit_waist_L"
+                | "cf_hit_berry"
+                | "cf_hit_spine02_L"
+                | "cf_hit_shoulder_L"
+                | "cf_hit_shoulder_R"
+                | "cf_hit_arm_L"
+                | "cf_hit_arm_R"
+                | "cf_hit_spine01"
+                | "cf_d_sk_top"
+                | "cf_d_sk_00_00"
+                | "cf_d_sk_01_00"
+                | "cf_d_sk_02_00"
+                | "cf_d_sk_03_00"
+                | "cf_d_sk_04_00"
+                | "cf_d_sk_05_00"
+                | "cf_d_sk_06_00"
+                | "cf_d_sk_07_00"
+        )
+    }
+
     fn is_slider_unlocker_clamped_rot_bone(bone_name: &str) -> bool {
         let lower = bone_name.to_ascii_lowercase();
         lower.starts_with("cf_s_mune")
@@ -2136,27 +2234,44 @@ impl RigAssets {
         let mut head_fk_rot_overrides: HashMap<String, Quat> = HashMap::new();
         let mut head_anim_rot_overrides: HashMap<String, Quat> = HashMap::new();
 
-        // Apply custom Koikatsu AnimationClip OR built-in procedural pose
+        // Apply custom Koikatsu AnimationClip OR built-in procedural pose.
+        // In Koikatsu, `Animator` evaluates the AnimationClip onto ALL animated bones (including
+        // corrective joint bones like `cf_d_kneeF_*`, `cf_s_kneeB_*`, `cf_s_elbo_*`, `cf_s_elboback_*`,
+        // `cf_s_leg_*`, `cf_d_siri_*`, `cf_d_sirihit_*`, `cf_d_arm01..03_*`, `cf_d_forearm02_*`,
+        // `cf_d_wrist_*`, `cf_d_hand_*`, `cf_d_thigh01..03_*`, `cf_d_leg02..03_*`, `cf_d_shoulder02_*`,
+        // `cf_d_bust00`), while `ShapeBodyInfoFemale::Update()` overwrites only its 86 `DstName`
+        // body-proportion slider bones in LateUpdate.
         if let Some(anim) = &pose.custom_anim {
             let samples = anim.sample_all(pose.custom_anim_time, pose.custom_anim_loop);
-            for (bname, pos_opt, rot_opt, _scl_opt) in samples {
-                let is_shape_bone = bname.starts_with("cf_s_")
-                    || bname.starts_with("cf_d_")
-                    || bname == "cf_n_height";
+            for (bname, pos_opt, rot_opt, scl_opt) in samples {
+                let is_shape_dst = Self::is_body_shape_dst_bone(bname);
                 if let Some(&bi) = body_idx.get(bname) {
-                    let (s, mut r, mut p) = decompose_trs_safe(local_mats[bi]);
-                    if let Some(q) = rot_opt {
-                        if !is_shape_bone {
+                    if !is_shape_dst {
+                        let (mut s, mut r, mut p) = decompose_trs_safe(local_mats[bi]);
+                        if let Some(q) = rot_opt {
                             r = q;
                         }
-                    }
-                    if let Some(ap) = pos_opt {
-                        if bname == "cf_j_hips" || bname == "cf_j_root" {
+                        if let Some(ap) = pos_opt {
                             let rest_p = Vec3::from(self.base.body_bones[bi].pos);
                             p += ap - rest_p;
                         }
+                        if let Some(ascl) = scl_opt {
+                            let rest_s = Vec3::from(self.base.body_bones[bi].scale);
+                            let ratio = Vec3::new(
+                                if rest_s.x.abs() > 1e-5 { ascl.x / rest_s.x } else { ascl.x },
+                                if rest_s.y.abs() > 1e-5 { ascl.y / rest_s.y } else { ascl.y },
+                                if rest_s.z.abs() > 1e-5 { ascl.z / rest_s.z } else { ascl.z },
+                            );
+                            if ratio.is_finite()
+                                && ratio.x.abs() > 0.05
+                                && ratio.y.abs() > 0.05
+                                && ratio.z.abs() > 0.05
+                            {
+                                s *= ratio;
+                            }
+                        }
+                        local_mats[bi] = Mat4::from_scale_rotation_translation(s, r, p);
                     }
-                    local_mats[bi] = Mat4::from_scale_rotation_translation(s, r, p);
                 } else if let Some(q) = rot_opt {
                     if !bname.starts_with("cf_J_Face")
                         && !bname.starts_with("cf_J_Eye")
@@ -4826,7 +4941,8 @@ impl RigAssets {
             }
             let tuck_top = clothes_state[0] == 0;
             let tuck_bra = !top_hides_bra && clothes_state[2] == 0;
-            if body_visible && body_out_end > body_out_start && (tuck_top || tuck_bra) {
+            let tuck_legs = clothes_state[5] == 0 || clothes_state[6] == 0;
+            if body_visible && body_out_end > body_out_start && (tuck_top || tuck_bra || tuck_legs) {
                 Self::tuck_body_under_clothes(
                     &mut out,
                     body_out_start..body_out_end,
@@ -4835,10 +4951,22 @@ impl RigAssets {
                     char_scale,
                     tuck_top,
                     tuck_bra,
+                    clothes_state[5] == 0,
+                    clothes_state[6] == 0,
                 );
             }
             if clothes_state[0] == 0 && !top_hides_bot && clothes_state[1] < 3 {
-                Self::tuck_skirt_under_outer_top(&mut out, clothes_out_start, char_scale);
+                let hips_p = world_map
+                    .get("cf_j_waist01")
+                    .or_else(|| world_map.get("cf_j_hips"))
+                    .map(|m| m.col(3).truncate())
+                    .unwrap_or(Vec3::ZERO);
+                Self::tuck_skirt_under_outer_top_at(
+                    &mut out,
+                    clothes_out_start,
+                    char_scale,
+                    Vec2::new(hips_p.x, hips_p.z),
+                );
             }
 
             // 5. Accessories (including MoreAccessories slots >= 20, UAR zipmods, MaterialEditor & addMove)
@@ -5042,6 +5170,8 @@ impl RigAssets {
                             .or_else(|| m.meta.textures.get("_AlphaMask").and_then(|x| x.clone()));
                         let another_ramp_tex = find_me_tex(slot, &mat_base, single_mat, "AnotherRamp")
                             .or_else(|| m.meta.textures.get("_AnotherRamp").and_then(|x| x.clone()));
+                        let glass_ramp_tex = find_me_tex(slot, &mat_base, single_mat, "GlassRamp")
+                            .or_else(|| m.meta.textures.get("_GlassRamp").and_then(|x| x.clone()));
                         let metallic_gloss_tex = find_me_tex(slot, &mat_base, single_mat, "MetallicGlossMap")
                             .or_else(|| m.meta.textures.get("_MetallicGlossMap").and_then(|x| x.clone()));
                         let line_mask_tex = find_me_tex(slot, &mat_base, single_mat, "LineMask")
@@ -5140,25 +5270,45 @@ impl RigAssets {
                             let def_c0 = if part.use_color[0] { ap.color[0] } else { mat_col("_Color", [1.0; 4]) };
                             let def_c1 = if part.use_color[1] { ap.color[1] } else { mat_col("_Color2", [1.0; 4]) };
                             let def_c2 = if part.use_color[2] { ap.color[2] } else { mat_col("_Color3", [1.0; 4]) };
-                            let mut c_base = if is_glass {
+                            let has_me_color4 = card.me_color_props.iter().any(|o| {
+                                o.object_type == 2
+                                    && o.coord_idx as usize == coord_idx
+                                    && o.slot as usize == slot
+                                    && (single_mat || o.mat_name.is_empty() || clean_mat_name(&o.mat_name) == mat_base)
+                                    && o.property.trim_start_matches('_').eq_ignore_ascii_case("Color4")
+                            });
+                            let c_base = if is_glass {
+                                // Koikatsu `ChaControl::ChangeAccessoryColor` writes `ap.color[3]`
+                                // into `_Color4` on `rendAlpha` (keeping `_Color` intact!).
+                                // Respect full opacity (`alpha = 1.0`, e.g. reflective swim goggles
+                                // `acs_m_swimgoggleR`) while falling back to the material's native
+                                // `_Color4.a` (e.g. `0.197` on clear eyeglasses) when a card left
+                                // `ap.color[3].a == 1.0` on a naturally translucent lens material.
                                 let mut gcol = find_me_color(slot, &mat_base, single_mat, "Color4", ap.color[3]);
-                                if (gcol[3] - 1.0).abs() < 0.01 {
-                                    gcol[3] = mat_col("_Color4", [1.0, 1.0, 1.0, 0.22])[3];
+                                if !has_me_color4 && (gcol[3] - 1.0).abs() < 0.01 {
+                                    let mat_a = mat_col("_Color4", [1.0, 1.0, 1.0, 0.22])[3];
+                                    if mat_a < 0.99 {
+                                        gcol[3] = mat_a;
+                                    }
                                 }
-                                gcol[3] = gcol[3].clamp(0.10, 0.72);
+                                gcol[3] = gcol[3].clamp(0.0, 1.0);
                                 gcol
                             } else if is_matcap {
                                 find_me_color(slot, &mat_base, single_mat, "Color", mat_col("_Color", [1.0; 4]))
                             } else {
                                 find_me_color(slot, &mat_base, single_mat, "Color", def_c0)
                             };
-                            if is_glass && c_base[0] > 0.95 && c_base[1] > 0.95 && c_base[2] > 0.95 {
-                                c_base[0] = 0.88;
-                                c_base[1] = 0.94;
-                                c_base[2] = 0.98;
-                            }
-                            let c2 = find_me_color(slot, &mat_base, single_mat, "Color2", def_c1);
+                            let c2 = if is_glass {
+                                // `Shader Forge/toon_glasses_lod0` uses `_Color` ("GlassColor") for
+                                // reflection/ramp/rim tint (e.g. bright orange on swim goggles).
+                                find_me_color(slot, &mat_base, single_mat, "Color", mat_col("_Color", [1.0; 4]))
+                            } else {
+                                find_me_color(slot, &mat_base, single_mat, "Color2", def_c1)
+                            };
                             let c3 = find_me_color(slot, &mat_base, single_mat, "Color3", def_c2);
+                            let glass_col_inv = find_me_float(slot, &mat_base, single_mat, "ColorInverse", mat_f("_ColorInverse", 0.0));
+                            let glass_col_sort = find_me_float(slot, &mat_base, single_mat, "ColorSort", mat_f("_ColorSort", 0.0));
+                            let glass_rim_pow = find_me_float(slot, &mat_base, single_mat, "RimPower", mat_f("_RimPower", 1.0)).clamp(1.0, 9.0);
                             let transparent_overlay = is_glass
                                 || render_queue >= 3000
                                 || shader_name.contains("main_alpha")
@@ -5225,7 +5375,11 @@ impl RigAssets {
                                 color3: c3,
                                 color4: [spec_pow, if is_glass { spec_col[3] } else { spec_luma }, rim_pow, rim_v],
                                 shadow_color: sh_col,
-                                extra2: if is_glass { [spec_pow, rim_pow, rim_v, sh_ext] } else { [not_use_tex_spec, tint_without_mask, rim_v, sh_ext] },
+                                extra2: if is_glass {
+                                    [glass_col_inv, glass_col_sort, glass_rim_pow, 0.0]
+                                } else {
+                                    [not_use_tex_spec, tint_without_mask, rim_v, sh_ext]
+                                },
                                 gloss: sh_ext,
                                 main_tex_path: if is_matcap { matcap_tex } else { main_tex },
                                 mask_tex_path: mask_tex,
@@ -5236,7 +5390,7 @@ impl RigAssets {
                                 double_sided: true,
                                 transparent_overlay,
                                 alpha_layer: 6,
-                                another_ramp_path: eff_ar_path,
+                                another_ramp_path: if is_glass { glass_ramp_tex } else { eff_ar_path },
                                 line_mask_path: eff_lm_path,
                                 surf_params: sp1,
                                 surf_params2: sp2,
@@ -5253,8 +5407,10 @@ impl RigAssets {
         out
     }
 
-    /// Gently inset torso/bust skin vertices covered by an opaque upper-body garment so sparse cloth
-    /// triangles never show skin circles poking through tight shirts or dresses.
+    /// Gently inset torso/bust/limb skin vertices covered by opaque garments so sparse cloth
+    /// triangles never show skin poking through tight shirts, long sleeves, pantyhose, or socks
+    /// (especially during extreme knee/elbow bends in sitting poses or with uncensor body meshes).
+    #[allow(clippy::too_many_arguments)]
     fn tuck_body_under_clothes(
         out: &mut [RenderSubmesh],
         body_range: std::ops::Range<usize>,
@@ -5263,158 +5419,195 @@ impl RigAssets {
         char_scale: f32,
         tuck_top: bool,
         tuck_bra: bool,
+        tuck_panst: bool,
+        tuck_socks: bool,
     ) {
-        let cell = 0.032 * char_scale;
-        let inv_cell = 1.0 / cell;
-        let min_clearance = 0.0055 * char_scale;
-        let max_inset = 0.016 * char_scale;
-        let max_tan2 = (0.018 * char_scale) * (0.018 * char_scale);
-        let n_proj_min = -0.022 * char_scale;
-        let n_proj_max = 0.025 * char_scale;
+        let tuck_pass = |out: &mut [RenderSubmesh],
+                         body_range: std::ops::Range<usize>,
+                         match_cloth: &dyn Fn(&str) -> bool,
+                         match_bone: &dyn Fn(&str) -> bool,
+                         min_clearance: f32,
+                         max_inset: f32,
+                         max_tan: f32| {
+            let cell = 0.032 * char_scale;
+            let inv_cell = 1.0 / cell;
+            let max_tan2 = max_tan * max_tan;
+            let n_proj_min = -0.022 * char_scale;
+            let n_proj_max = 0.025 * char_scale;
 
-        let mut raw_pts: Vec<(Vec3, Vec3)> = Vec::new();
-        let mut bb_min = Vec3::splat(f32::INFINITY);
-        let mut bb_max = Vec3::splat(f32::NEG_INFINITY);
-        for sm in &out[clothes_start..] {
-            if sm.transparent_overlay || sm.kind != 0 {
-                continue;
+            let mut raw_pts: Vec<(Vec3, Vec3)> = Vec::new();
+            let mut bb_min = Vec3::splat(f32::INFINITY);
+            let mut bb_max = Vec3::splat(f32::NEG_INFINITY);
+            for sm in &out[clothes_start..] {
+                if sm.transparent_overlay || sm.kind != 0 || !match_cloth(&sm.name) {
+                    continue;
+                }
+                raw_pts.reserve(sm.vertices.len());
+                for v in &sm.vertices {
+                    let p = Vec3::from(v.position);
+                    let n = Vec3::from(v.normal).normalize_or_zero();
+                    bb_min = bb_min.min(p);
+                    bb_max = bb_max.max(p);
+                    raw_pts.push((p, n));
+                }
             }
-            let is_top_mesh = sm.name.starts_with("cloth_0_")
-                || sm.name.starts_with("top_sub_0_")
-                || sm.name.starts_with("top_sub_1_");
-            let is_bra_mesh = sm.name.starts_with("cloth_2_");
-            if !((tuck_top && is_top_mesh) || (tuck_bra && is_bra_mesh)) {
-                continue;
+            if raw_pts.is_empty() {
+                return;
             }
-            raw_pts.reserve(sm.vertices.len());
-            for v in &sm.vertices {
-                let p = Vec3::from(v.position);
-                let n = Vec3::from(v.normal).normalize_or_zero();
-                bb_min = bb_min.min(p);
-                bb_max = bb_max.max(p);
-                raw_pts.push((p, n));
+            let g_min_x = (bb_min.x * inv_cell).floor() as i32;
+            let g_min_y = (bb_min.y * inv_cell).floor() as i32;
+            let g_min_z = (bb_min.z * inv_cell).floor() as i32;
+            let nx = (((bb_max.x * inv_cell).floor() as i32 - g_min_x + 1).max(1) as usize).min(128);
+            let ny = (((bb_max.y * inv_cell).floor() as i32 - g_min_y + 1).max(1) as usize).min(128);
+            let nz = (((bb_max.z * inv_cell).floor() as i32 - g_min_z + 1).max(1) as usize).min(128);
+            let total_cells = nx * ny * nz;
+            let mut counts = vec![0u32; total_cells + 1];
+            for &(p, _) in &raw_pts {
+                let ix = ((p.x * inv_cell).floor() as i32 - g_min_x).clamp(0, nx as i32 - 1) as usize;
+                let iy = ((p.y * inv_cell).floor() as i32 - g_min_y).clamp(0, ny as i32 - 1) as usize;
+                let iz = ((p.z * inv_cell).floor() as i32 - g_min_z).clamp(0, nz as i32 - 1) as usize;
+                counts[(ix * ny + iy) * nz + iz + 1] += 1;
             }
-        }
-        if raw_pts.is_empty() {
-            return;
-        }
-        // Dense CSR 3D grid over the cloth AABB: zero SipHash calls, cache-local linear slices!
-        let g_min_x = (bb_min.x * inv_cell).floor() as i32;
-        let g_min_y = (bb_min.y * inv_cell).floor() as i32;
-        let g_min_z = (bb_min.z * inv_cell).floor() as i32;
-        let nx = (((bb_max.x * inv_cell).floor() as i32 - g_min_x + 1).max(1) as usize).min(128);
-        let ny = (((bb_max.y * inv_cell).floor() as i32 - g_min_y + 1).max(1) as usize).min(128);
-        let nz = (((bb_max.z * inv_cell).floor() as i32 - g_min_z + 1).max(1) as usize).min(128);
-        let total_cells = nx * ny * nz;
-        let mut counts = vec![0u32; total_cells + 1];
-        for &(p, _) in &raw_pts {
-            let ix = ((p.x * inv_cell).floor() as i32 - g_min_x).clamp(0, nx as i32 - 1) as usize;
-            let iy = ((p.y * inv_cell).floor() as i32 - g_min_y).clamp(0, ny as i32 - 1) as usize;
-            let iz = ((p.z * inv_cell).floor() as i32 - g_min_z).clamp(0, nz as i32 - 1) as usize;
-            counts[(ix * ny + iy) * nz + iz + 1] += 1;
-        }
-        for i in 1..=total_cells {
-            counts[i] += counts[i - 1];
-        }
-        let mut cursor = counts[..total_cells].to_vec();
-        let mut sorted_pts = vec![(Vec3::ZERO, Vec3::ZERO); raw_pts.len()];
-        for &(p, n) in &raw_pts {
-            let ix = ((p.x * inv_cell).floor() as i32 - g_min_x).clamp(0, nx as i32 - 1) as usize;
-            let iy = ((p.y * inv_cell).floor() as i32 - g_min_y).clamp(0, ny as i32 - 1) as usize;
-            let iz = ((p.z * inv_cell).floor() as i32 - g_min_z).clamp(0, nz as i32 - 1) as usize;
-            let cidx = (ix * ny + iy) * nz + iz;
-            let dst = cursor[cidx] as usize;
-            cursor[cidx] += 1;
-            sorted_pts[dst] = (p, n);
-        }
+            for i in 1..=total_cells {
+                counts[i] += counts[i - 1];
+            }
+            let mut cursor = counts[..total_cells].to_vec();
+            let mut sorted_pts = vec![(Vec3::ZERO, Vec3::ZERO); raw_pts.len()];
+            for &(p, n) in &raw_pts {
+                let ix = ((p.x * inv_cell).floor() as i32 - g_min_x).clamp(0, nx as i32 - 1) as usize;
+                let iy = ((p.y * inv_cell).floor() as i32 - g_min_y).clamp(0, ny as i32 - 1) as usize;
+                let iz = ((p.z * inv_cell).floor() as i32 - g_min_z).clamp(0, nz as i32 - 1) as usize;
+                let cidx = (ix * ny + iy) * nz + iz;
+                let dst = cursor[cidx] as usize;
+                cursor[cidx] += 1;
+                sorted_pts[dst] = (p, n);
+            }
 
-        let query_min = bb_min - Vec3::splat(cell);
-        let query_max = bb_max + Vec3::splat(cell);
-        for (bi, sm) in out[body_range].iter_mut().enumerate() {
-            let Some(bm) = body_meshes.get(bi) else {
-                continue;
-            };
-            let torso_mask: Vec<bool> = bm
-                .meta
-                .bone_names
-                .iter()
-                .map(|bn| {
+            let query_min = bb_min - Vec3::splat(cell);
+            let query_max = bb_max + Vec3::splat(cell);
+            for (bi, sm) in out[body_range].iter_mut().enumerate() {
+                let Some(bm) = body_meshes.get(bi) else {
+                    continue;
+                };
+                let bone_mask: Vec<bool> = bm.meta.bone_names.iter().map(|bn| match_bone(bn)).collect();
+                for (vi, sv) in bm.vertices.iter().enumerate() {
+                    let mut w_match = 0.0f32;
+                    for k in 0..4 {
+                        let b_idx = sv.bones[k] as usize;
+                        if b_idx < bone_mask.len() && bone_mask[b_idx] {
+                            w_match += sv.weights[k];
+                        }
+                    }
+                    if w_match < 0.25 {
+                        continue;
+                    }
+                    let p = Vec3::from(sm.vertices[vi].position);
+                    if p.x < query_min.x
+                        || p.x > query_max.x
+                        || p.y < query_min.y
+                        || p.y > query_max.y
+                        || p.z < query_min.z
+                        || p.z > query_max.z
+                    {
+                        continue;
+                    }
+                    let n = Vec3::from(sm.vertices[vi].normal).normalize_or_zero();
+                    let gx = (p.x * inv_cell).floor() as i32 - g_min_x;
+                    let gy = (p.y * inv_cell).floor() as i32 - g_min_y;
+                    let gz = (p.z * inv_cell).floor() as i32 - g_min_z;
+                    let x0 = (gx - 1).max(0) as usize;
+                    let x1 = (gx + 1).min(nx as i32 - 1);
+                    let y0 = (gy - 1).max(0) as usize;
+                    let y1 = (gy + 1).min(ny as i32 - 1);
+                    let z0 = (gz - 1).max(0) as usize;
+                    let z1 = (gz + 1).min(nz as i32 - 1);
+                    if x1 < x0 as i32 || y1 < y0 as i32 || z1 < z0 as i32 {
+                        continue;
+                    }
+                    let mut best_tan2 = max_tan2;
+                    let mut best_depth = f32::INFINITY;
+                    for ix in x0..=(x1 as usize) {
+                        let x_off = ix * ny;
+                        for iy in y0..=(y1 as usize) {
+                            let xy_off = (x_off + iy) * nz;
+                            let start = counts[xy_off + z0] as usize;
+                            let end = counts[xy_off + (z1 as usize) + 1] as usize;
+                            for &(q, nq) in &sorted_pts[start..end] {
+                                if n.dot(nq) <= 0.30 {
+                                    continue;
+                                }
+                                let d = q - p;
+                                let n_proj = d.dot(n);
+                                if n_proj <= n_proj_min || n_proj >= n_proj_max {
+                                    continue;
+                                }
+                                let tan2 = (d - n * n_proj).length_squared();
+                                if tan2 < best_tan2 {
+                                    best_tan2 = tan2;
+                                    best_depth = n_proj;
+                                }
+                            }
+                        }
+                    }
+                    if best_depth < min_clearance && best_depth > n_proj_min {
+                        let shift = (min_clearance - best_depth).min(max_inset);
+                        sm.vertices[vi].position = (p - n * shift).to_array();
+                    }
+                }
+            }
+        };
+
+        if tuck_top || tuck_bra {
+            tuck_pass(
+                out,
+                body_range.clone(),
+                &|name| {
+                    let is_top = name.starts_with("cloth_0_")
+                        || name.starts_with("top_sub_0_")
+                        || name.starts_with("top_sub_1_");
+                    let is_bra = name.starts_with("cloth_2_");
+                    (tuck_top && is_top) || (tuck_bra && is_bra)
+                },
+                &|bn| {
                     if tuck_top {
                         bn.contains("bust")
                             || bn.contains("spine")
                             || bn.contains("bnip")
                             || bn.contains("shoulder")
-                            || bn.contains("arm00")
+                            || bn.contains("arm")
+                            || bn.contains("forearm")
+                            || bn.contains("elbo")
                             || bn.contains("waist")
                     } else {
                         bn.contains("bust") || bn.contains("bnip")
                     }
-                })
-                .collect();
-            for (vi, sv) in bm.vertices.iter().enumerate() {
-                let mut w_torso = 0.0f32;
-                for k in 0..4 {
-                    let b_idx = sv.bones[k] as usize;
-                    if b_idx < torso_mask.len() && torso_mask[b_idx] {
-                        w_torso += sv.weights[k];
-                    }
-                }
-                if w_torso < 0.25 {
-                    continue;
-                }
-                let p = Vec3::from(sm.vertices[vi].position);
-                if p.x < query_min.x
-                    || p.x > query_max.x
-                    || p.y < query_min.y
-                    || p.y > query_max.y
-                    || p.z < query_min.z
-                    || p.z > query_max.z
-                {
-                    continue;
-                }
-                let n = Vec3::from(sm.vertices[vi].normal).normalize_or_zero();
-                let gx = (p.x * inv_cell).floor() as i32 - g_min_x;
-                let gy = (p.y * inv_cell).floor() as i32 - g_min_y;
-                let gz = (p.z * inv_cell).floor() as i32 - g_min_z;
-                let x0 = (gx - 1).max(0) as usize;
-                let x1 = (gx + 1).min(nx as i32 - 1);
-                let y0 = (gy - 1).max(0) as usize;
-                let y1 = (gy + 1).min(ny as i32 - 1);
-                let z0 = (gz - 1).max(0) as usize;
-                let z1 = (gz + 1).min(nz as i32 - 1);
-                if x1 < x0 as i32 || y1 < y0 as i32 || z1 < z0 as i32 {
-                    continue;
-                }
-                let mut best_tan2 = max_tan2;
-                let mut best_depth = f32::INFINITY;
-                for ix in x0..=(x1 as usize) {
-                    let x_off = ix * ny;
-                    for iy in y0..=(y1 as usize) {
-                        let xy_off = (x_off + iy) * nz;
-                        let start = counts[xy_off + z0] as usize;
-                        let end = counts[xy_off + (z1 as usize) + 1] as usize;
-                        for &(q, nq) in &sorted_pts[start..end] {
-                            if n.dot(nq) <= 0.30 {
-                                continue;
-                            }
-                            let d = q - p;
-                            let n_proj = d.dot(n);
-                            if n_proj <= n_proj_min || n_proj >= n_proj_max {
-                                continue;
-                            }
-                            let tan2 = (d - n * n_proj).length_squared();
-                            if tan2 < best_tan2 {
-                                best_tan2 = tan2;
-                                best_depth = n_proj;
-                            }
-                        }
-                    }
-                }
-                if best_depth < min_clearance && best_depth > n_proj_min {
-                    let shift = (min_clearance - best_depth).min(max_inset);
-                    sm.vertices[vi].position = (p - n * shift).to_array();
-                }
-            }
+                },
+                0.0055 * char_scale,
+                0.016 * char_scale,
+                0.018 * char_scale,
+            );
+        }
+
+        if tuck_panst || tuck_socks {
+            tuck_pass(
+                out,
+                body_range,
+                &|name| {
+                    (tuck_panst && name.starts_with("cloth_5_"))
+                        || (tuck_socks && name.starts_with("cloth_6_"))
+                },
+                &|bn| {
+                    bn.contains("thigh")
+                        || bn.contains("leg")
+                        || bn.contains("knee")
+                        || bn.contains("foot")
+                        || bn.contains("toes")
+                        || (tuck_panst && (bn.contains("siri") || bn.contains("waist02")))
+                },
+                0.0024 * char_scale,
+                0.008 * char_scale,
+                0.015 * char_scale,
+            );
         }
     }
 
@@ -5424,6 +5617,15 @@ impl RigAssets {
         out: &mut [RenderSubmesh],
         clothes_start: usize,
         char_scale: f32,
+    ) {
+        Self::tuck_skirt_under_outer_top_at(out, clothes_start, char_scale, Vec2::ZERO);
+    }
+
+    fn tuck_skirt_under_outer_top_at(
+        out: &mut [RenderSubmesh],
+        clothes_start: usize,
+        char_scale: f32,
+        hips_xz: Vec2,
     ) {
         let mut sk_min = Vec3::splat(f32::INFINITY);
         let mut sk_max = Vec3::splat(f32::NEG_INFINITY);
@@ -5470,9 +5672,10 @@ impl RigAssets {
                     return;
                 }
                 let n_len = n.length();
+                let rad_xz = Vec2::new(p.x - hips_xz.x, p.z - hips_xz.y);
                 if n_len < 1e-4
                     || n.y <= -0.35 * n_len
-                    || Vec2::new(p.x, p.z).dot(Vec2::new(n.x, n.z)) <= 0.10 * n_len * Vec2::new(p.x, p.z).length()
+                    || rad_xz.dot(Vec2::new(n.x, n.z)) <= 0.10 * n_len * rad_xz.length()
                 {
                     return;
                 }
@@ -8052,4 +8255,173 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_pose_corrective_bones_and_orange_goggles() {
+        let abdata = std::path::PathBuf::from(r"E:\koikatsu\abdata");
+        let card_p = Path::new("Lazy.png");
+        if !abdata.exists() || !card_p.exists() {
+            return;
+        }
+        let worker = crate::backend::BackendWorker::spawn(
+            "python".to_string(),
+            std::path::PathBuf::from("python/kk_backend.py"),
+            abdata.clone(),
+            std::path::PathBuf::from("cache"),
+        );
+
+        // 1) Pose corrective bones in GSit_00 (`Sit 1 · Maker`) + body slider preservation
+        worker.send_extract_animation(1, "custom/custompose.unity3d", "GSit_00");
+        let anim_path = loop {
+            match worker.res_rx.recv().unwrap() {
+                crate::backend::BackendMsg::AnimationExtracted { seq: 1, path, error, .. } => {
+                    break path.unwrap_or_else(|| panic!("GSit_00 clip extraction failed: {:?}", error));
+                }
+                crate::backend::BackendMsg::Error(e) => panic!("backend err: {e}"),
+                _ => {}
+            }
+        };
+        let anim = std::sync::Arc::new(
+            crate::pose::LoadedAnimation::load_json(Path::new(&anim_path))
+                .expect("load GSit_00"),
+        );
+
+        let mut card = load_card(card_p).expect("load Lazy.png");
+        // Put knee-high socks (cat 111 id 3) and apply non-default bust slider to verify Invariant #7
+        card.coordinates[0].parts[6].id = 3;
+        if let Some(bust_sz) = card.custom.body.shape_value_body.get_mut(4) {
+            *bust_sz = 0.85;
+        }
+        // Apply サンプルSP3 coordinate card (contains orange swim goggles mod 123/1606) onto coord 1
+        let sp3_p = Path::new(r"E:\koikatsu\UserData\coordinate\female\modpack\kkcoordef_20210315004228976.png");
+        let has_sp3 = sp3_p.exists();
+        if has_sp3 {
+            let coord_card = crate::card::load_coordinate(sp3_p).expect("load sp3 coord");
+            card.apply_coordinate(1, &coord_card, None);
+        }
+
+        let fetch_coord = |seq: u64, cidx: usize, c: &KoikatsuCard| -> RigAssets {
+            worker.send(crate::backend::build_request(c, cidx, seq));
+            loop {
+                match worker.res_rx.recv().unwrap() {
+                    crate::backend::BackendMsg::Ready(r) if r.seq == seq => {
+                        assert!(r.ok, "extract seq={seq} failed: {:?}", r.error);
+                        return RigAssets::load_from_response(&r).expect("load rig");
+                    }
+                    crate::backend::BackendMsg::Error(e) => panic!("backend err: {e}"),
+                    _ => {}
+                }
+            }
+        };
+
+        let rig0 = fetch_coord(2, 0, &card);
+        let bust = EffectiveBustState {
+            sliders: PushupBodySliders::from_body_custom(&card.custom.body),
+            flatten_nipples: false,
+            pushup_active: false,
+            active_source: "None",
+            bra_worn: false,
+            eff_firmness: 0.0,
+        };
+        let stand_pose = PoseParams::default();
+        let mut sit_pose = PoseParams::default();
+        sit_pose.custom_anim = Some(std::sync::Arc::clone(&anim));
+        sit_pose.custom_anim_time = 0.22;
+
+        let wm_stand = rig0.compute_bone_world_map(&card, 0, &stand_pose, &bust, ([Vec3::ZERO; 2], [Vec3::ZERO; 2]), false);
+        let wm_sit = rig0.compute_bone_world_map(&card, 0, &sit_pose, &bust, ([Vec3::ZERO; 2], [Vec3::ZERO; 2]), false);
+
+        // Corrective bones must be actively animated in GSit_00 (not frozen at standing rest!)
+        let (_, r_kneef_stand, _) = decompose_trs_safe(wm_stand["cf_d_kneeF_L"]);
+        let (_, r_kneef_sit, _) = decompose_trs_safe(wm_sit["cf_d_kneeF_L"]);
+        let (_, r_leg_sit, _) = decompose_trs_safe(wm_sit["cf_j_leg01_L"]);
+        let rel_kneef = (r_leg_sit.inverse() * r_kneef_sit).angle_between(Quat::IDENTITY).to_degrees();
+        assert!(
+            rel_kneef > 55.0 && r_kneef_stand.angle_between(r_kneef_sit).to_degrees() > 20.0,
+            "cf_d_kneeF_L must rotate correctively in GSit_00 (rel_deg={rel_kneef:.1})"
+        );
+        let (s_leg_stand, _, _) = decompose_trs_safe(wm_stand["cf_s_leg_L"]);
+        let (s_leg_sit, _, _) = decompose_trs_safe(wm_sit["cf_s_leg_L"]);
+        assert!(
+            s_leg_sit.x / s_leg_stand.x.max(1e-4) > 1.4 && s_leg_sit.z / s_leg_stand.z.max(1e-4) > 2.2,
+            "cf_s_leg_L must receive animated scale in GSit_00 (stand={s_leg_stand:?} sit={s_leg_sit:?})"
+        );
+
+        // Body proportion slider bone (`cf_s_bust01_L`, in ShapeBodyInfoFemale::DstName) must stay scaled!
+        let (s_bust_stand, _, _) = decompose_trs_safe(wm_stand["cf_s_bust01_L"]);
+        let (s_bust_sit, _, _) = decompose_trs_safe(wm_sit["cf_s_bust01_L"]);
+        assert!(
+            (s_bust_stand - s_bust_sit).length() < 0.02,
+            "Body proportion slider cf_s_bust01_L must be preserved during GSit_00: stand={s_bust_stand:?} sit={s_bust_sit:?}"
+        );
+
+        // Skinned meshes in GSit_00 must be finite and socks must sit cleanly over bent knee
+        let sit_subs = rig0.build_render_meshes(&card, 0, &[0; 9], true, 0, true, true, &sit_pose, &HashMap::new());
+        for sm in &sit_subs {
+            for v in &sm.vertices {
+                assert!(v.position[0].is_finite() && v.position[1].is_finite() && v.position[2].is_finite());
+            }
+        }
+        let body_sm = sit_subs.iter().find(|s| s.name == "o_body_a").expect("o_body_a");
+        let body_meshes = rig0.parts.get("body_uncensor")
+            .filter(|p| !p.meshes.is_empty())
+            .map(|p| p.meshes.as_slice())
+            .unwrap_or(&rig0.base.body_meshes);
+        let body_meta = body_meshes.iter().find(|m| m.meta.name == "o_body_a").expect("o_body_a meta");
+        let sock_sm = sit_subs.iter().find(|s| s.name.starts_with("cloth_6_")).expect("cloth_6 socks");
+        let knee_c = wm_sit["cf_j_leg01_L"].col(3).truncate();
+        let is_leg_v = |vi: usize| -> bool {
+            let sv = &body_meta.vertices[vi];
+            (0..4).any(|k| {
+                sv.weights[k] > 0.05
+                    && body_meta.meta.bone_names.get(sv.bones[k] as usize)
+                        .is_some_and(|bn| bn.contains("knee") || bn.contains("leg01_L"))
+            })
+        };
+        let body_knee_max_z = body_sm.vertices.iter().enumerate()
+            .filter(|&(vi, _)| is_leg_v(vi))
+            .map(|(_, v)| Vec3::from(v.position))
+            .filter(|p| p.distance(knee_c) < 0.09)
+            .map(|p| p.z)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let sock_knee_max_z = sock_sm.vertices.iter()
+            .map(|v| Vec3::from(v.position))
+            .filter(|p| p.distance(knee_c) < 0.09)
+            .map(|p| p.z)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            body_knee_max_z < sock_knee_max_z,
+            "Body knee must stay tucked inside knee-high socks in GSit_00: body_z={body_knee_max_z:.4} sock_z={sock_knee_max_z:.4}"
+        );
+
+        // 2) Orange reflective swim goggles (`サンプルSP3`, `acs_o_swimgoggles_r1`)
+        if has_sp3 {
+            let rig1 = fetch_coord(3, 1, &card);
+            let subs = rig1.build_render_meshes(&card, 1, &[0; 9], true, 0, true, true, &stand_pose, &HashMap::new());
+            let lens = subs
+                .iter()
+                .find(|s| s.name.contains("swimgoggles_r1"))
+                .expect("acs_o_swimgoggles_r1 submesh expected on サンプルSP3");
+            assert_eq!(lens.kind, 8, "Swim goggles lens must use toon_glasses shader kind 8");
+            assert!(
+                lens.base_color[3] >= 0.99,
+                "Opaque swim goggles must keep _Color4.a == 1.0 (got {})",
+                lens.base_color[3]
+            );
+            assert!(
+                lens.color2[0] > 0.85 && lens.color2[1] > 0.55 && lens.color2[2] < 0.55,
+                "Swim goggles GlassColor (_Color -> color2) must stay orange, got {:?}",
+                lens.color2
+            );
+            assert!(
+                lens.another_ramp_path.as_deref().is_some_and(|p| Path::new(p).exists()),
+                "Swim goggles _GlassRamp must be extracted and bound (got {:?})",
+                lens.another_ramp_path
+            );
+            assert!(
+                lens.main_tex_path.as_deref().is_some_and(|p| Path::new(p).exists()),
+                "Swim goggles _MainTex must be bound (got {:?})",
+                lens.main_tex_path
+            );
+        }
+    }
 }
