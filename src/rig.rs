@@ -44,7 +44,12 @@ pub struct CustomShapeRow {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BlendShapeMeta {
     pub name: String,
+    #[serde(default)]
     pub deltas: Vec<(u32, f32, f32, f32, f32, f32, f32)>,
+    #[serde(default)]
+    pub bin_offset: usize,
+    #[serde(default)]
+    pub bin_count: usize,
 }
 
 fn default_cloth_state() -> String {
@@ -1168,6 +1173,63 @@ pub struct EffectiveBustState {
     pub eff_firmness: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MouthPatternDef {
+    pub name: &'static str,
+    pub face: (&'static str, &'static str),
+    pub nose: (&'static str, &'static str),
+    pub tooth: (&'static str, &'static str),
+    pub canine: (&'static str, &'static str),
+    pub tang: (&'static str, &'static str),
+}
+
+/// Exact 43 Koikatsu MouthCtrl patterns extracted from `bo_head_00.unity3d` (`FaceBlendShape.MouthCtrl`).
+pub const MOUTH_PATTERNS: [MouthPatternDef; 43] = [
+    MouthPatternDef { name: "Default",          face: ("_def_cl", "_def_op"),         nose: ("_def_cl", "_def_op"),         tooth: ("_def_cl", "_def_op"),       canine: ("_def_cl", "_def_op"),       tang: ("_def_cl", "_def_op") },
+    MouthPatternDef { name: "Smile",            face: ("_bisyou_op", "_egao_op"),     nose: ("_bisyou_op", "_egao_op"),     tooth: ("_def_cl", "_egao_op"),      canine: ("_def_cl", "_egao_op"),      tang: ("_bisyou_op", "_egao_op") },
+    MouthPatternDef { name: "Happy",            face: ("_uresi_cl", "_uresi_op"),     nose: ("_uresi_cl", "_uresi_op"),     tooth: ("_uresi_cl", "_uresi_op"),   canine: ("_uresi_cl", "_uresi_op"),   tang: ("_uresi_cl", "_uresi_op") },
+    MouthPatternDef { name: "Happy (S)",        face: ("_bisyou_op", "_uresi_s_op"),  nose: ("_bisyou_op", "_uresi_s_op"),  tooth: ("_def_cl", "_uresi_s_op"),   canine: ("_def_cl", "_uresi_s_op"),   tang: ("_bisyou_op", "_uresi_s_op") },
+    MouthPatternDef { name: "Happy (SS)",       face: ("_bisyou_op", "_uresi_ss_op"), nose: ("_bisyou_op", "_uresi_ss_op"), tooth: ("_def_cl", "_uresi_ss_op"),  canine: ("_def_cl", "_uresi_ss_op"),  tang: ("_bisyou_op", "_uresi_ss_op") },
+    MouthPatternDef { name: "Doki",             face: ("_doki_cl", "_doki_s_op"),     nose: ("_doki_cl", "_doki_s_op"),     tooth: ("_doki_cl", "_doki_s_op"),   canine: ("_doki_cl", "_doki_s_op"),   tang: ("_doki_cl", "_doki_s_op") },
+    MouthPatternDef { name: "Doki (S)",         face: ("_doki_s_cl", "_doki_s_op"),   nose: ("_doki_s_cl", "_doki_s_op"),   tooth: ("_doki_s_cl", "_doki_s_op"), canine: ("_doki_s_cl", "_doki_s_op"), tang: ("_doki_s_cl", "_doki_s_op") },
+    MouthPatternDef { name: "Doki (SS)",        face: ("_doki_ss_cl", "_doki_ss_op"), nose: ("_doki_ss_cl", "_doki_ss_op"), tooth: ("_doki_ss_cl", "_doki_ss_op"), canine: ("_doki_ss_cl", "_doki_ss_op"), tang: ("_doki_ss_cl", "_doki_ss_op") },
+    MouthPatternDef { name: "Angry",            face: ("_ikari_cl", "_ikari_op"),     nose: ("_ikari_cl", "_ikari_op"),     tooth: ("_ikari_cl", "_ikari_op"),   canine: ("_ikari_cl", "_ikari_op"),   tang: ("_ikari_cl", "_ikari_op") },
+    MouthPatternDef { name: "Angry 2",          face: ("_ikari_cl", "_ikari02_op"),   nose: ("_ikari_cl", "_ikari02_op"),   tooth: ("_ikari_cl", "_ikari02_op"), canine: ("_ikari_cl", "_ikari02_op"), tang: ("_ikari_cl", "_ikari02_op") },
+    MouthPatternDef { name: "Serious 1",        face: ("_doki_ss_cl", "_sinken02_op"), nose: ("_doki_ss_cl", "_sinken02_op"), tooth: ("_doki_ss_cl", "_sinken02_op"), canine: ("_doki_ss_cl", "_sinken02_op"), tang: ("_doki_ss_cl", "_sinken02_op") },
+    MouthPatternDef { name: "Serious 2",        face: ("_sinken03_cl", "_sinken03_op"), nose: ("_sinken03_cl", "_sinken03_op"), tooth: ("_sinken03_cl", "_sinken03_op"), canine: ("_sinken03_cl", "_sinken03_op"), tang: ("_sinken03_cl", "_sinken03_op") },
+    MouthPatternDef { name: "Hate",             face: ("_sinken03_cl", "_keno_op"),   nose: ("_sinken03_cl", "_keno_op"),   tooth: ("_sinken03_cl", "_keno_op"), canine: ("_sinken03_cl", "_keno_op"), tang: ("_sinken03_cl", "_keno_op") },
+    MouthPatternDef { name: "Lonely",           face: ("_doki_ss_cl", "_sabisi_op"),  nose: ("_doki_ss_cl", "_sabisi_op"),  tooth: ("_doki_ss_cl", "_sabisi_op"), canine: ("_doki_ss_cl", "_sabisi_op"), tang: ("_doki_ss_cl", "_sabisi_op") },
+    MouthPatternDef { name: "Flustered",        face: ("_sinken03_cl", "_aseri_op"),  nose: ("_sinken03_cl", "_aseri_op"),  tooth: ("_sinken03_cl", "_aseri_op"), canine: ("_sinken03_cl", "_aseri_op"), tang: ("_sinken03_cl", "_aseri_op") },
+    MouthPatternDef { name: "Dissatisfied",     face: ("_human_cl", "_o_l_op"),       nose: ("_human_cl", "_o_l_op"),       tooth: ("_human_cl", "_e_s_op"),     canine: ("_human_cl", "_e_l_op"),     tang: ("_human_cl", "_e_s_op") },
+    MouthPatternDef { name: "Amazed",           face: ("_doki_ss_cl", "_akire_op"),   nose: ("_doki_ss_cl", "_akire_op"),   tooth: ("_doki_ss_cl", "_akire_op"), canine: ("_doki_ss_cl", "_akire_op"), tang: ("_doki_ss_cl", "_akire_op") },
+    MouthPatternDef { name: "Surprised",        face: ("_def_cl", "_odoro_op"),       nose: ("_def_cl", "_odoro_op"),       tooth: ("_def_cl", "_odoro_op"),     canine: ("_def_cl", "_odoro_op"),     tang: ("_def_cl", "_odoro_op") },
+    MouthPatternDef { name: "Surprised (S)",    face: ("_def_cl", "_odoro_s_op"),     nose: ("_def_cl", "_odoro_s_op"),     tooth: ("_def_cl", "_odoro_s_op"),   canine: ("_def_cl", "_odoro_s_op"),   tang: ("_def_cl", "_odoro_s_op") },
+    MouthPatternDef { name: "Smug",             face: ("_doya_cl", "_doya_op"),       nose: ("_doya_cl", "_doya_op"),       tooth: ("_doya_cl", "_doya_op"),     canine: ("_doya_cl", "_doya_op"),     tang: ("_doya_cl", "_doya_op") },
+    MouthPatternDef { name: "Tongue Out",       face: ("_pero_cl", "_pero_cl"),       nose: ("_pero_cl", "_pero_cl"),       tooth: ("_pero_cl", "_pero_cl"),     canine: ("_pero_cl", "_pero_cl"),     tang: ("_pero_cl", "_pero_cl") },
+    MouthPatternDef { name: "Lick",             face: ("_def_cl", "_name_op"),        nose: ("_def_cl", "_name_op"),        tooth: ("_def_cl", "_name_op"),      canine: ("_def_cl", "_name_op"),      tang: ("_def_cl", "_name_op") },
+    MouthPatternDef { name: "Hold in Mouth",    face: ("_def_cl", "_kuwae_op"),       nose: ("_def_cl", "_kuwae_op"),       tooth: ("_def_cl", "_kuwae_op"),     canine: ("_def_cl", "_kuwae_op"),     tang: ("_def_cl", "_kuwae_op") },
+    MouthPatternDef { name: "Kiss",             face: ("_kisu_op", "_kisu_op"),       nose: ("_kisu_op", "_kisu_op"),       tooth: ("_kisu_op", "_kisu_op"),     canine: ("_kisu_op", "_kisu_op"),     tang: ("_kisu_op", "_kisu_op") },
+    MouthPatternDef { name: "Lick 2",           face: ("_name02_op", "_name02_op"),   nose: ("_name02_op", "_name02_op"),   tooth: ("_name02_op", "_name02_op"), canine: ("_name02_op", "_name02_op"), tang: ("_name02_op", "_name02_op") },
+    MouthPatternDef { name: "A (Small)",        face: ("_n_s_cl", "_a_s_op"),         nose: ("_n_s_op", "_a_s_op"),         tooth: ("_def_cl", "_a_s_op"),       canine: ("_def_cl", "_a_s_op"),       tang: ("_def_cl", "_a_s_op") },
+    MouthPatternDef { name: "A (Large)",        face: ("_n_l_cl", "_a_l_op"),         nose: ("_n_l_op", "_a_l_op"),         tooth: ("_def_cl", "_a_l_op"),       canine: ("_def_cl", "_a_l_op"),       tang: ("_def_cl", "_a_l_op") },
+    MouthPatternDef { name: "I (Small)",        face: ("_n_s_cl", "_i_s_op"),         nose: ("_n_s_op", "_i_s_op"),         tooth: ("_def_cl", "_i_s_cl"),       canine: ("_def_cl", "_i_l_cl"),       tang: ("_def_cl", "_def_cl") },
+    MouthPatternDef { name: "I (Large)",        face: ("_n_l_cl", "_i_l_op"),         nose: ("_n_l_op", "_i_l_op"),         tooth: ("_def_cl", "_i_l_cl"),       canine: ("_def_cl", "_i_l_cl"),       tang: ("_def_cl", "_def_cl") },
+    MouthPatternDef { name: "U (Small)",        face: ("_n_s_cl", "_u_s_op"),         nose: ("_n_s_op", "_u_s_op"),         tooth: ("_def_cl", "_akire_op"),     canine: ("_def_cl", "_akire_op"),     tang: ("_def_cl", "_akire_op") },
+    MouthPatternDef { name: "U (Large)",        face: ("_n_l_cl", "_u_l_op"),         nose: ("_n_l_op", "_u_l_op"),         tooth: ("_def_cl", "_akire_op"),     canine: ("_def_cl", "_akire_op"),     tang: ("_def_cl", "_akire_op") },
+    MouthPatternDef { name: "E (Small)",        face: ("_n_s_cl", "_e_s_op"),         nose: ("_n_s_op", "_e_s_op"),         tooth: ("_def_cl", "_e_s_op"),       canine: ("_def_cl", "_e_l_op"),       tang: ("_def_cl", "_e_s_op") },
+    MouthPatternDef { name: "E (Large)",        face: ("_n_l_cl", "_e_l_op"),         nose: ("_n_l_op", "_e_l_op"),         tooth: ("_def_cl", "_e_s_op"),       canine: ("_def_cl", "_e_l_op"),       tang: ("_def_cl", "_e_s_op") },
+    MouthPatternDef { name: "O (Small)",        face: ("_n_s_cl", "_o_s_op"),         nose: ("_n_s_op", "_o_s_op"),         tooth: ("_def_cl", "_e_s_op"),       canine: ("_def_cl", "_e_l_op"),       tang: ("_def_cl", "_e_s_op") },
+    MouthPatternDef { name: "O (Large)",        face: ("_n_l_cl", "_o_l_op"),         nose: ("_n_l_op", "_o_l_op"),         tooth: ("_def_cl", "_e_s_op"),       canine: ("_def_cl", "_e_l_op"),       tang: ("_def_cl", "_e_s_op") },
+    MouthPatternDef { name: "N (Small)",        face: ("_n_s_cl", "_n_s_cl"),         nose: ("_n_s_op", "_n_s_op"),         tooth: ("_def_cl", "_def_cl"),       canine: ("_def_cl", "_def_cl"),       tang: ("_def_cl", "_def_cl") },
+    MouthPatternDef { name: "N (Large)",        face: ("_n_l_cl", "_n_l_cl"),         nose: ("_n_l_op", "_n_l_op"),         tooth: ("_def_cl", "_def_cl"),       canine: ("_def_cl", "_def_cl"),       tang: ("_def_cl", "_def_cl") },
+    MouthPatternDef { name: "Cat",              face: ("_neko_cl", "_neko_op"),       nose: ("_def_cl", "_def_op"),         tooth: ("_def_cl", "_e_s_op"),       canine: ("_def_cl", "_e_l_op"),       tang: ("_def_cl", "_e_s_op") },
+    MouthPatternDef { name: "Triangle",         face: ("_san_op", "_san_op"),         nose: ("_san_op", "_san_op"),         tooth: ("_e_s_op", "_e_s_op"),       canine: ("_e_l_op", "_e_l_op"),       tang: ("_e_s_op", "_e_s_op") },
+    MouthPatternDef { name: "Broad Smile",      face: ("_niko_cl", "_niko_op"),       nose: ("_niko_cl", "_niko_op"),       tooth: ("_def_cl", "_niko_op"),      canine: ("_def_cl", "_niko_op"),      tang: ("_def_cl", "_sinken03_op") },
+    MouthPatternDef { name: "Eat",              face: ("_mogu_op", "_tabe_op"),       nose: ("_uresi_cl", "_sinken02_op"),  tooth: ("_def_cl", "_niko_op"),      canine: ("_def_cl", "_niko_op"),      tang: ("_def_cl", "_sinken03_op") },
+    MouthPatternDef { name: "Chew",             face: ("_mogu_cl", "_mogu_op"),       nose: ("_n_l_op", "_uresi_cl"),       tooth: ("_def_cl", "_def_cl"),       canine: ("_def_cl", "_def_cl"),       tang: ("_def_cl", "_def_cl") },
+    MouthPatternDef { name: "Pout (Closed)",    face: ("_human_cl", "_human_cl"),     nose: ("_human_cl", "_human_cl"),     tooth: ("_human_cl", "_human_cl"),   canine: ("_human_cl", "_human_cl"),   tang: ("_human_cl", "_human_cl") },
+];
+
 #[derive(Clone, Debug)]
 pub struct PoseParams {
     pub pose_idx: usize,
@@ -1223,7 +1285,7 @@ impl Default for PoseParams {
     }
 }
 
-fn load_mesh_from_bin(meta: MeshMeta, bin: &[u8]) -> Option<LoadedMesh> {
+fn load_mesh_from_bin(mut meta: MeshMeta, bin: &[u8]) -> Option<LoadedMesh> {
     let stride = meta.vertex_stride.unwrap_or(64);
     let v_bytes = meta.vertex_count * stride;
     if meta.vertex_offset + v_bytes > bin.len() {
@@ -1236,49 +1298,57 @@ fn load_mesh_from_bin(meta: MeshMeta, bin: &[u8]) -> Option<LoadedMesh> {
 
     let mut vertices = Vec::with_capacity(meta.vertex_count);
     let vb = &bin[meta.vertex_offset..meta.vertex_offset + v_bytes];
-    for i in 0..meta.vertex_count {
-        let o = i * stride;
-        let f = |off: usize| -> f32 { f32::from_le_bytes(vb[o + off..o + off + 4].try_into().unwrap()) };
-        let u = |off: usize| -> u32 { u32::from_le_bytes(vb[o + off..o + off + 4].try_into().unwrap()) };
-        let uv0 = Vec2::new(f(24), f(28));
-        if stride >= 80 {
+    #[inline(always)]
+    fn rd_f32(b: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+    #[inline(always)]
+    fn rd_u32(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+    if stride >= 80 {
+        for c in vb.chunks_exact(stride) {
             vertices.push(SkinnedVertex {
-                pos: Vec3::new(f(0), f(4), f(8)),
-                norm: Vec3::new(f(12), f(16), f(20)),
-                uv: uv0,
-                uv2: Vec2::new(f(32), f(36)),
-                uv1: Vec2::new(f(40), f(44)),
-                bones: [u(48), u(52), u(56), u(60)],
-                weights: [f(64), f(68), f(72), f(76)],
+                pos: Vec3::new(rd_f32(c, 0), rd_f32(c, 4), rd_f32(c, 8)),
+                norm: Vec3::new(rd_f32(c, 12), rd_f32(c, 16), rd_f32(c, 20)),
+                uv: Vec2::new(rd_f32(c, 24), rd_f32(c, 28)),
+                uv2: Vec2::new(rd_f32(c, 32), rd_f32(c, 36)),
+                uv1: Vec2::new(rd_f32(c, 40), rd_f32(c, 44)),
+                bones: [rd_u32(c, 48), rd_u32(c, 52), rd_u32(c, 56), rd_u32(c, 60)],
+                weights: [rd_f32(c, 64), rd_f32(c, 68), rd_f32(c, 72), rd_f32(c, 76)],
             });
-        } else if stride >= 72 {
+        }
+    } else if stride >= 72 {
+        for c in vb.chunks_exact(stride) {
             vertices.push(SkinnedVertex {
-                pos: Vec3::new(f(0), f(4), f(8)),
-                norm: Vec3::new(f(12), f(16), f(20)),
-                uv: uv0,
-                uv2: Vec2::new(f(32), f(36)),
+                pos: Vec3::new(rd_f32(c, 0), rd_f32(c, 4), rd_f32(c, 8)),
+                norm: Vec3::new(rd_f32(c, 12), rd_f32(c, 16), rd_f32(c, 20)),
+                uv: Vec2::new(rd_f32(c, 24), rd_f32(c, 28)),
+                uv2: Vec2::new(rd_f32(c, 32), rd_f32(c, 36)),
                 uv1: Vec2::ZERO,
-                bones: [u(40), u(44), u(48), u(52)],
-                weights: [f(56), f(60), f(64), f(68)],
+                bones: [rd_u32(c, 40), rd_u32(c, 44), rd_u32(c, 48), rd_u32(c, 52)],
+                weights: [rd_f32(c, 56), rd_f32(c, 60), rd_f32(c, 64), rd_f32(c, 68)],
             });
-        } else {
+        }
+    } else {
+        for c in vb.chunks_exact(stride) {
+            let uv0 = Vec2::new(rd_f32(c, 24), rd_f32(c, 28));
             vertices.push(SkinnedVertex {
-                pos: Vec3::new(f(0), f(4), f(8)),
-                norm: Vec3::new(f(12), f(16), f(20)),
+                pos: Vec3::new(rd_f32(c, 0), rd_f32(c, 4), rd_f32(c, 8)),
+                norm: Vec3::new(rd_f32(c, 12), rd_f32(c, 16), rd_f32(c, 20)),
                 uv: uv0,
                 uv2: uv0,
                 uv1: Vec2::ZERO,
-                bones: [u(32), u(36), u(40), u(44)],
-                weights: [f(48), f(52), f(56), f(60)],
+                bones: [rd_u32(c, 32), rd_u32(c, 36), rd_u32(c, 40), rd_u32(c, 44)],
+                weights: [rd_f32(c, 48), rd_f32(c, 52), rd_f32(c, 56), rd_f32(c, 60)],
             });
         }
     }
 
     let mut indices = Vec::with_capacity(meta.index_count);
     let ib = &bin[meta.index_offset..meta.index_offset + i_bytes];
-    for i in 0..meta.index_count {
-        let o = i * 4;
-        indices.push(u32::from_le_bytes(ib[o..o + 4].try_into().unwrap()));
+    for c in ib.chunks_exact(4) {
+        indices.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     }
 
     let bindposes = meta
@@ -1286,6 +1356,28 @@ fn load_mesh_from_bin(meta: MeshMeta, bin: &[u8]) -> Option<LoadedMesh> {
         .iter()
         .map(|arr| Mat4::from_cols_array(arr))
         .collect();
+
+    // Decode compact binary blendshape deltas if present (28 bytes/delta: u32 + 6*f32)
+    for bs in &mut meta.blendshapes {
+        if bs.deltas.is_empty() && bs.bin_count > 0 {
+            let b_bytes = bs.bin_count * 28;
+            if bs.bin_offset + b_bytes <= bin.len() {
+                let slice = &bin[bs.bin_offset..bs.bin_offset + b_bytes];
+                bs.deltas = Vec::with_capacity(bs.bin_count);
+                for c in slice.chunks_exact(28) {
+                    bs.deltas.push((
+                        rd_u32(c, 0),
+                        rd_f32(c, 4),
+                        rd_f32(c, 8),
+                        rd_f32(c, 12),
+                        rd_f32(c, 16),
+                        rd_f32(c, 20),
+                        rd_f32(c, 24),
+                    ));
+                }
+            }
+        }
+    }
 
     Some(LoadedMesh {
         meta,
@@ -1296,11 +1388,11 @@ fn load_mesh_from_bin(meta: MeshMeta, bin: &[u8]) -> Option<LoadedMesh> {
 }
 
 fn load_part_from_disk(slot_key: &str, ppaths: &crate::backend::PartPaths) -> Result<LoadedPart, String> {
-    let mstr = std::fs::read_to_string(&ppaths.meta)
+    let mbytes = std::fs::read(&ppaths.meta)
         .map_err(|e| format!("{slot_key} meta read failed ({}): {e}", ppaths.meta))?;
     let pbin = std::fs::read(&ppaths.bin)
         .map_err(|e| format!("{slot_key} bin read failed ({}): {e}", ppaths.bin))?;
-    let pmeta = serde_json::from_str::<PartMeta>(&mstr)
+    let pmeta = serde_json::from_slice::<PartMeta>(&mbytes)
         .map_err(|e| format!("{slot_key} meta JSON parse failed ({}): {e}", ppaths.meta))?;
     let state_type = pmeta.state_type;
     let meshes = pmeta
@@ -1352,15 +1444,15 @@ fn load_part_from_disk(slot_key: &str, ppaths: &crate::backend::PartPaths) -> Re
 
 impl BaseRigAssets {
     pub fn load(resp: &ExtractResponse) -> Result<Self, String> {
-        let base_meta_str = std::fs::read_to_string(&resp.base.meta)
+        let base_meta_bytes = std::fs::read(&resp.base.meta)
             .map_err(|e| format!("Failed reading base meta: {e}"))?;
         let base_meta: BaseMeta =
-            serde_json::from_str(&base_meta_str).map_err(|e| format!("Base meta JSON: {e}"))?;
+            serde_json::from_slice(&base_meta_bytes).map_err(|e| format!("Base meta JSON: {e}"))?;
         let base_bin =
             std::fs::read(&resp.base.bin).map_err(|e| format!("Failed reading base bin: {e}"))?;
 
-        let cat_str = std::fs::read_to_string(&resp.catalog).unwrap_or_default();
-        let cat: CatalogFile = serde_json::from_str(&cat_str).unwrap_or(CatalogFile {
+        let cat_bytes = std::fs::read(&resp.catalog).unwrap_or_default();
+        let cat: CatalogFile = serde_json::from_slice(&cat_bytes).unwrap_or(CatalogFile {
             custom_body: vec![],
             custom_head: vec![],
             categories: None,
@@ -1461,41 +1553,83 @@ impl RigAssets {
         };
 
         let mut parts: HashMap<String, Arc<LoadedPart>> = HashMap::with_capacity(resp.parts.len());
-        let mut to_load: Vec<(&String, &crate::backend::PartPaths, String)> = Vec::new();
+        // Deduplicate by `cache_k` so duplicate accessory slots sharing the same mesh file only read/parse ONCE!
+        let mut unique_to_load: Vec<(String, &crate::backend::PartPaths, Vec<String>)> = Vec::new();
+        let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut active_cache_keys: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(resp.parts.len());
+
         for (slot_key, ppaths) in &resp.parts {
             let cache_k = format!("{}|{}", ppaths.meta, ppaths.hide_bot);
+            active_cache_keys.insert(cache_k.clone());
             if let Some(cached) = part_cache.get(&cache_k) {
                 parts.insert(slot_key.clone(), Arc::clone(cached));
+            } else if let Some(&idx) = key_to_idx.get(&cache_k) {
+                unique_to_load[idx].2.push(slot_key.clone());
             } else {
-                to_load.push((slot_key, ppaths, cache_k));
+                let idx = unique_to_load.len();
+                key_to_idx.insert(cache_k.clone(), idx);
+                unique_to_load.push((cache_k, ppaths, vec![slot_key.clone()]));
             }
         }
 
-        if !to_load.is_empty() {
-            let loaded: Vec<(String, String, LoadedPart)> = std::thread::scope(|s| {
-                let handles: Vec<_> = to_load
-                    .into_iter()
-                    .map(|(sk, pp, ck)| {
-                        let sk_name = sk.clone();
-                        s.spawn(move || match load_part_from_disk(&sk_name, pp) {
-                            Ok(lp) => Some((sk_name, ck, lp)),
-                            Err(e) => {
-                                crate::logger::error("rig", e);
-                                None
-                            }
+        if !unique_to_load.is_empty() {
+            let loaded: Vec<(usize, LoadedPart)> = if unique_to_load.len() == 1 {
+                let (_, pp, ref slots) = unique_to_load[0];
+                match load_part_from_disk(&slots[0], pp) {
+                    Ok(lp) => vec![(0, lp)],
+                    Err(e) => {
+                        crate::logger::error("rig", e);
+                        Vec::new()
+                    }
+                }
+            } else {
+                let n_workers = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 12))
+                    .unwrap_or(4)
+                    .min(unique_to_load.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let slice = &unique_to_load;
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = (0..n_workers)
+                        .map(|_| {
+                            let next_ref = &next_idx;
+                            s.spawn(move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if i >= slice.len() {
+                                        break;
+                                    }
+                                    let (_, pp, ref slots) = slice[i];
+                                    match load_part_from_disk(&slots[0], pp) {
+                                        Ok(lp) => local.push((i, lp)),
+                                        Err(e) => crate::logger::error("rig", e),
+                                    }
+                                }
+                                local
+                            })
                         })
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-            });
-            if part_cache.len() > 256 {
-                part_cache.clear();
+                        .collect();
+                    let mut all = Vec::with_capacity(unique_to_load.len());
+                    for h in handles {
+                        if let Ok(v) = h.join() {
+                            all.extend(v);
+                        }
+                    }
+                    all
+                })
+            };
+            if part_cache.len() + loaded.len() > 1024 {
+                part_cache.retain(|k, _| active_cache_keys.contains(k));
             }
-            for (slot_key, cache_k, mut lp) in loaded {
-                lp.meshes.iter_mut().for_each(|_| {});
+            for (idx, lp) in loaded {
+                let (ref cache_k, _, ref slots) = unique_to_load[idx];
                 let arc = Arc::new(lp);
-                part_cache.insert(cache_k, Arc::clone(&arc));
-                parts.insert(slot_key, arc);
+                part_cache.insert(cache_k.clone(), Arc::clone(&arc));
+                for sk in slots {
+                    parts.insert(sk.clone(), Arc::clone(&arc));
+                }
             }
         }
 
@@ -1599,7 +1733,21 @@ impl RigAssets {
         }
     }
 
+    fn is_slider_unlocker_clamped_rot_bone(bone_name: &str) -> bool {
+        let lower = bone_name.to_ascii_lowercase();
+        lower.starts_with("cf_s_mune")
+            || lower.starts_with("cf_s_mouth")
+            || lower.starts_with("cf_s_leglow")
+            || lower.contains("mayutip")
+            || (lower.contains("thigh") && lower.contains("01"))
+            || (lower.starts_with("cf_a_bust") && lower.contains("_size"))
+    }
+
     fn sample_anm_key(keys: &[AnmKey], t_norm: f32) -> (Vec3, Vec3, Vec3) {
+        Self::sample_anm_key_for_bone("", keys, t_norm)
+    }
+
+    fn sample_anm_key_for_bone(bone_name: &str, keys: &[AnmKey], t_norm: f32) -> (Vec3, Vec3, Vec3) {
         if keys.is_empty() {
             return (Vec3::ZERO, Vec3::ZERO, Vec3::ONE);
         }
@@ -1607,28 +1755,42 @@ impl RigAssets {
             let k = &keys[0];
             return (Vec3::from(k.pos), Vec3::from(k.rot), Vec3::from(k.scale));
         }
-        let max_idx = (keys.len() - 1) as f32;
         let t = t_norm.clamp(-2.0, 3.0);
-        let f = t * max_idx;
-        let (i0, i1, alpha) = if f <= 0.0 {
-            (0, 1, f)
-        } else if f >= max_idx {
-            (keys.len() - 2, keys.len() - 1, f - (keys.len() - 2) as f32)
-        } else {
-            let i0 = (f.floor() as usize).min(keys.len() - 2);
-            (i0, i0 + 1, f - i0 as f32)
+        let shortest_delta = |a: f32, b: f32| -> f32 {
+            (b - a + 540.0).rem_euclid(360.0) - 180.0
         };
+        if t < 0.0 || t > 1.0 {
+            // Exact Koikatsu SliderUnlocker (SliderMath::CalculatePosition/Scale/SafeCalculateRotation):
+            // extrapolates linearly across the full [keys[0] .. keys[last]] span rather than the first/last step.
+            let k_first = &keys[0];
+            let k_last = &keys[keys.len() - 1];
+            let pos = Vec3::from(k_first.pos) + (Vec3::from(k_last.pos) - Vec3::from(k_first.pos)) * t;
+            let scale = (Vec3::from(k_first.scale)
+                + (Vec3::from(k_last.scale) - Vec3::from(k_first.scale)) * t)
+                .max(Vec3::splat(0.05));
+            let rot = if Self::is_slider_unlocker_clamped_rot_bone(bone_name) {
+                if t < 0.0 { Vec3::from(k_first.rot) } else { Vec3::from(k_last.rot) }
+            } else {
+                Vec3::new(
+                    k_first.rot[0] + shortest_delta(k_first.rot[0], k_last.rot[0]) * t,
+                    k_first.rot[1] + shortest_delta(k_first.rot[1], k_last.rot[1]) * t,
+                    k_first.rot[2] + shortest_delta(k_first.rot[2], k_last.rot[2]) * t,
+                )
+            };
+            return (pos, rot, scale);
+        }
+        let max_idx = (keys.len() - 1) as f32;
+        let f = t * max_idx;
+        let i0 = (f.floor() as usize).min(keys.len() - 2);
+        let i1 = i0 + 1;
+        let alpha = f - i0 as f32;
         let k0 = &keys[i0];
         let k1 = &keys[i1];
-        let shortest_deg = |a: f32, b: f32| -> f32 {
-            let d = (b - a + 540.0).rem_euclid(360.0) - 180.0;
-            a + d * alpha
-        };
         let pos = Vec3::from(k0.pos).lerp(Vec3::from(k1.pos), alpha);
         let rot = Vec3::new(
-            shortest_deg(k0.rot[0], k1.rot[0]),
-            shortest_deg(k0.rot[1], k1.rot[1]),
-            shortest_deg(k0.rot[2], k1.rot[2]),
+            k0.rot[0] + shortest_delta(k0.rot[0], k1.rot[0]) * alpha,
+            k0.rot[1] + shortest_delta(k0.rot[1], k1.rot[1]) * alpha,
+            k0.rot[2] + shortest_delta(k0.rot[2], k1.rot[2]) * alpha,
         );
         let scale = Vec3::from(k0.scale).lerp(Vec3::from(k1.scale), alpha).max(Vec3::splat(0.05));
         (pos, rot, scale)
@@ -1817,7 +1979,12 @@ impl RigAssets {
                 if flags[1] { p.y = ap.y; }
                 if flags[2] { p.z = ap.z; }
                 if flags[3] || flags[4] || flags[5] {
-                    q = Self::unity_euler_to_quat(ar);
+                    let (ry, rx, rz) = q.to_euler(glam::EulerRot::YXZ);
+                    let mut e = Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees());
+                    if flags[3] { e.x = ar.x; }
+                    if flags[4] { e.y = ar.y; }
+                    if flags[5] { e.z = ar.z; }
+                    q = Self::unity_euler_to_quat(e);
                 }
                 if flags[6] { s.x = ascl.x; }
                 if flags[7] { s.y = ascl.y; }
@@ -2261,7 +2428,7 @@ impl RigAssets {
                 .copied()
                 .unwrap_or(0.5);
             if let Some(keys) = self.base.anm_head.get(&row.bone) {
-                let (kp, kr, ks) = Self::sample_anm_key(keys, val);
+                let (kp, kr, ks) = Self::sample_anm_key_for_bone(&row.bone, keys, val);
                 let entry = h_axes
                     .entry(row.bone.as_str())
                     .or_insert((Vec3::ZERO, Vec3::ZERO, Vec3::ONE, [false; 9]));
@@ -2286,7 +2453,12 @@ impl RigAssets {
                 if flags[1] { p.y = ap.y; }
                 if flags[2] { p.z = ap.z; }
                 if flags[3] || flags[4] || flags[5] {
-                    q = Self::unity_euler_to_quat(ar);
+                    let (ry, rx, rz) = q.to_euler(glam::EulerRot::YXZ);
+                    let mut e = Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees());
+                    if flags[3] { e.x = ar.x; }
+                    if flags[4] { e.y = ar.y; }
+                    if flags[5] { e.z = ar.z; }
+                    q = Self::unity_euler_to_quat(e);
                 }
                 if flags[6] { s.x = ascl.x; }
                 if flags[7] { s.y = ascl.y; }
@@ -2425,13 +2597,15 @@ impl RigAssets {
                 let mut r = Quat::from_xyzw(b.rot[0], b.rot[1], b.rot[2], b.rot[3]).normalize();
                 let mut s = Vec3::from(b.scale);
                 if target_m1 == Some(i) {
-                    p += move_trs.0;
-                    r = (r * move_trs.1).normalize();
-                    s *= move_trs.2;
+                    // Koikatsu ChaControl::UpdateAccessoryMoveFromInfo overwrites N_move's
+                    // localPosition/localEulerAngles/localScale directly with addMove[0].
+                    p = move_trs.0;
+                    r = move_trs.1;
+                    s = move_trs.2;
                 } else if target_m2 == Some(i) {
-                    p += move2_trs.0;
-                    r = (r * move2_trs.1).normalize();
-                    s *= move2_trs.2;
+                    p = move2_trs.0;
+                    r = move2_trs.1;
+                    s = move2_trs.2;
                 }
                 Mat4::from_scale_rotation_translation(s, r, p)
             })
@@ -2616,11 +2790,107 @@ impl RigAssets {
         fallback_parent: Mat4,
         blendshape_weights: &[(&str, &str, f32)],
     ) -> (Vec<GpuVertex>, Vec<u32>) {
+        // Compute bone skinning matrices
+        let has_skin = !mesh.meta.bone_names.is_empty() && !mesh.bindposes.is_empty();
+        let bone_mats: Vec<(Mat4, Mat3)> = if has_skin {
+            mesh.meta
+                .bone_names
+                .iter()
+                .enumerate()
+                .map(|(i, bname)| {
+                    let wm = part_world_vec
+                        .and_then(|wv| {
+                            mesh.meta
+                                .bone_indices
+                                .get(i)
+                                .copied()
+                                .filter(|&bi| bi >= 0)
+                                .and_then(|bi| wv.get(bi as usize).copied())
+                        })
+                        .or_else(|| world_map.get(bname).copied())
+                        .unwrap_or(fallback_parent);
+                    let bp = mesh.bindposes.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                    let m = wm * bp;
+                    let lin = Mat3::from_mat4(m);
+                    let nmat = if lin.determinant().abs() > 1e-8 {
+                        lin.inverse().transpose()
+                    } else {
+                        lin
+                    };
+                    (m, nmat)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let fb_lin = Mat3::from_mat4(fallback_parent);
+        let fallback_nmat = if fb_lin.determinant().abs() > 1e-8 {
+            fb_lin.inverse().transpose()
+        } else {
+            fb_lin
+        };
+
+        // Fast zero-allocation path when no blendshapes apply (body, clothes, hair, all accessories!)
+        let use_blendshapes = !mesh.meta.blendshapes.is_empty() && !blendshape_weights.is_empty();
+        if !use_blendshapes {
+            let mut out_verts = Vec::with_capacity(mesh.vertices.len());
+            if has_skin {
+                let bm_len = bone_mats.len();
+                for sv in &mesh.vertices {
+                    let p = sv.pos;
+                    let n = sv.norm;
+                    let mut sp = Vec3::ZERO;
+                    let mut sn = Vec3::ZERO;
+                    let mut wsum = 0.0;
+                    for k in 0..4 {
+                        let w = sv.weights[k];
+                        if w > 0.0001 {
+                            let bi = sv.bones[k] as usize;
+                            if bi < bm_len {
+                                let (m, nmat) = bone_mats[bi];
+                                sp += m.transform_point3(p) * w;
+                                sn += (nmat * n) * w;
+                                wsum += w;
+                            }
+                        }
+                    }
+                    let (wp, wn) = if wsum > 0.001 {
+                        (sp / wsum, sn.normalize_or_zero())
+                    } else {
+                        (
+                            fallback_parent.transform_point3(p),
+                            (fallback_nmat * n).normalize_or_zero(),
+                        )
+                    };
+                    out_verts.push(GpuVertex {
+                        position: wp.to_array(),
+                        normal: wn.to_array(),
+                        uv: sv.uv.to_array(),
+                        uv2: sv.uv2.to_array(),
+                        uv1: sv.uv1.to_array(),
+                    });
+                }
+            } else {
+                for sv in &mesh.vertices {
+                    let wp = fallback_parent.transform_point3(sv.pos);
+                    let wn = (fallback_nmat * sv.norm).normalize_or_zero();
+                    out_verts.push(GpuVertex {
+                        position: wp.to_array(),
+                        normal: wn.to_array(),
+                        uv: sv.uv.to_array(),
+                        uv2: sv.uv2.to_array(),
+                        uv1: sv.uv1.to_array(),
+                    });
+                }
+            }
+            return (out_verts, mesh.indices.clone());
+        }
+
         // Apply blendshapes to base positions/normals first
         let mut pos_buf: Vec<Vec3> = mesh.vertices.iter().map(|v| v.pos).collect();
         let mut norm_buf: Vec<Vec3> = mesh.vertices.iter().map(|v| v.norm).collect();
         let mut eye_moved: Vec<f32> = Vec::new();
-        if !mesh.meta.blendshapes.is_empty() && !blendshape_weights.is_empty() {
+        {
             let track_eyelids = mesh.meta.name == "cf_O_face";
             if track_eyelids {
                 eye_moved.resize(pos_buf.len(), 0.0);
@@ -2676,46 +2946,6 @@ impl RigAssets {
                 }
             }
         }
-
-        // Compute bone skinning matrices
-        let has_skin = !mesh.meta.bone_names.is_empty() && !mesh.bindposes.is_empty();
-        let bone_mats: Vec<(Mat4, Mat3)> = if has_skin {
-            mesh.meta
-                .bone_names
-                .iter()
-                .enumerate()
-                .map(|(i, bname)| {
-                    let wm = part_world_vec
-                        .and_then(|wv| {
-                            mesh.meta
-                                .bone_indices
-                                .get(i)
-                                .copied()
-                                .filter(|&bi| bi >= 0)
-                                .and_then(|bi| wv.get(bi as usize).copied())
-                        })
-                        .or_else(|| world_map.get(bname).copied())
-                        .unwrap_or(fallback_parent);
-                    let bp = mesh.bindposes.get(i).copied().unwrap_or(Mat4::IDENTITY);
-                    let m = wm * bp;
-                    let lin = Mat3::from_mat4(m);
-                    let nmat = if lin.determinant().abs() > 1e-8 {
-                        lin.inverse().transpose()
-                    } else {
-                        lin
-                    };
-                    (m, nmat)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let fb_lin = Mat3::from_mat4(fallback_parent);
-        let fallback_nmat = if fb_lin.determinant().abs() > 1e-8 {
-            fb_lin.inverse().transpose()
-        } else {
-            fb_lin
-        };
 
         let mut out_verts = Vec::with_capacity(mesh.vertices.len());
         for (i, sv) in mesh.vertices.iter().enumerate() {
@@ -2815,8 +3045,8 @@ impl RigAssets {
     ) -> EffectiveBustState {
         let base = PushupBodySliders::from_body_custom(&card.custom.body);
         let top_hides_bra = self.is_top_hiding_bra(clothes_state);
-        let bra_worn = !top_hides_bra && clothes_state[2] < 3 && self.slot_has_part(2, shoes_type);
-        let top_worn = clothes_state[0] < 3 && self.slot_has_part(0, shoes_type);
+        let bra_worn = !top_hides_bra && clothes_state[2] == 0 && self.slot_has_part(2, shoes_type);
+        let top_worn = clothes_state[0] == 0 && self.slot_has_part(0, shoes_type);
         let top_cfg = card.pushup.top.get(&coord_idx);
         let bra_cfg = card.pushup.bra.get(&coord_idx);
 
@@ -3327,16 +3557,26 @@ impl RigAssets {
 
         let mut out = Vec::new();
 
-        // 1. Base Body
+        // 1. Base Body (honoring KK_UncensorSelector `body_uncensor` mesh & textures when installed)
         let skin_main = card.custom.body.skin_main_color;
         let skin_sub = card.custom.body.skin_sub_color;
+        let body_meshes: &[LoadedMesh] = self
+            .parts
+            .get("body_uncensor")
+            .filter(|p| !p.meshes.is_empty())
+            .map(|p| p.meshes.as_slice())
+            .unwrap_or(&self.base.body_meshes);
         let body_tex = find_char_me_tex("cf_m_body", "MainTex")
+            .or_else(|| self.face_textures.get("body_uncensor_t").cloned())
             .or_else(|| self.base.base_textures.get("body_t").cloned());
+        let body_mc_tex = find_char_me_tex("cf_m_body", "ColorMask")
+            .or_else(|| self.face_textures.get("body_uncensor_mc").cloned())
+            .or_else(|| self.base.base_textures.get("body_mc").cloned());
         let body_detail_tex = find_char_me_tex("cf_m_body", "DetailMask")
             .or_else(|| self.face_textures.get("body_detail").cloned());
         let body_out_start = out.len();
         if body_visible {
-            for m in &self.base.body_meshes {
+            for m in body_meshes {
                 if is_me_hidden(4, 0, &m.meta.name) {
                     continue;
                 }
@@ -3373,13 +3613,13 @@ impl RigAssets {
                     kind: 1,
                     base_color: find_char_me_color(mat_raw, "Color", skin_main),
                     color2: skin_sub,
-                    color3: skin_sub,
+                    color3: card.custom.body.nail_color,
                     color4: card.custom.body.nip_color,
                     shadow_color: find_char_me_color(mat_raw, "ShadowColor", skin_sub),
                     extra2: [card.custom.body.areola_size, card.custom.body.nip_gloss_power, 2.0, 0.0],
                     gloss: card.custom.body.skin_gloss_power,
                     main_tex_path: body_tex.clone(),
-                    mask_tex_path: None,
+                    mask_tex_path: body_mc_tex.clone(),
                     detail_tex_path: body_detail_tex.clone(),
                     alpha_mask_path: None,
                     overlay_tex_path: self.face_textures.get("nip").cloned(),
@@ -3476,7 +3716,8 @@ impl RigAssets {
 
         // 2. Head + Face features
         // Compute eye/mouth blendshape weights (prefix + suffix so eye blinks don't affect mouth!)
-        let eye_closed = 1.0 - pose.eye_open.clamp(0.0, 1.0);
+        // Koikatsu ChaControl::ChangeEyesOpenMax clamps FBSBase.OpenMax to 0.92f
+        let eye_closed = 1.0 - pose.eye_open.clamp(0.0, 1.0) * 0.92;
         let mouth_open = pose.mouth_open.clamp(0.0, 1.0);
         let eye_pat = match pose.eyes_ptn {
             1 => "_egao_op",
@@ -3485,21 +3726,16 @@ impl RigAssets {
             4 => "_winkr_op",
             _ => "_def_op",
         };
-        let mut bs_weights: Vec<(&str, &str, f32)> = Vec::new();
+        let mut eye_bs_weights: Vec<(&str, &str, f32)> = Vec::new();
         if eye_closed > 0.02 {
-            bs_weights.push(("eye_", "_def_cl", eye_closed));
+            eye_bs_weights.push(("eye_", "_def_cl", eye_closed));
             if eye_closed < 0.98 {
-                bs_weights.push(("eye_", eye_pat, 1.0 - eye_closed));
+                eye_bs_weights.push(("eye_", eye_pat, 1.0 - eye_closed));
             }
         } else {
-            bs_weights.push(("eye_", eye_pat, 1.0));
+            eye_bs_weights.push(("eye_", eye_pat, 1.0));
         }
-        if mouth_open <= 0.02 {
-            bs_weights.push(("kuti_", "_def_cl", 1.0));
-        } else {
-            bs_weights.push(("kuti_", "_def_cl", 1.0 - mouth_open));
-            bs_weights.push(("kuti_", "_a_l_op", mouth_open));
-        }
+        let mouth_def = &MOUTH_PATTERNS[(pose.mouth_ptn.max(0) as usize).min(MOUTH_PATTERNS.len() - 1)];
 
         let head_meshes: &[LoadedMesh] = self
             .parts
@@ -3549,7 +3785,28 @@ impl RigAssets {
                 {
                     continue;
                 }
-                let (mut verts, idxs) = Self::skin_mesh(m, &world_map, head_mat, &bs_weights);
+                let mut mesh_bs = eye_bs_weights.clone();
+                let mouth_pair = match n {
+                    "cf_O_noseline" => Some(mouth_def.nose),
+                    "cf_O_tooth" => Some(mouth_def.tooth),
+                    "cf_O_canine" => Some(mouth_def.canine),
+                    "o_tang" => Some(mouth_def.tang),
+                    "cf_O_face" => Some(mouth_def.face),
+                    _ => None,
+                };
+                if let Some((cl_suf, op_suf)) = mouth_pair {
+                    if cl_suf == op_suf {
+                        mesh_bs.push(("kuti_", cl_suf, 1.0));
+                    } else if mouth_open <= 0.001 {
+                        mesh_bs.push(("kuti_", cl_suf, 1.0));
+                    } else if mouth_open >= 0.999 {
+                        mesh_bs.push(("kuti_", op_suf, 1.0));
+                    } else {
+                        mesh_bs.push(("kuti_", cl_suf, 1.0 - mouth_open));
+                        mesh_bs.push(("kuti_", op_suf, mouth_open));
+                    }
+                }
+                let (mut verts, idxs) = Self::skin_mesh(m, &world_map, head_mat, &mesh_bs);
                 if eye_closed > 0.25 && n.starts_with("cf_Ohitomi_") {
                     let head_fwd = head_mat.col(2).truncate().normalize_or_zero();
                     let retract = head_fwd * (0.003 * char_scale * ((eye_closed - 0.25) / 0.75).clamp(0.0, 1.0));
@@ -3585,15 +3842,19 @@ impl RigAssets {
                     None,
                     true,
                 ),
-                "cf_O_eyeline" if is_kage => (
-                    4,
-                    find_char_me_color(&mat_clean, "Color", [1.0, 1.0, 1.0, 0.75]),
-                    skin_sub,
-                    skin_sub,
-                    find_char_me_tex(&mat_clean, "MainTex").or_else(|| self.face_textures.get("eyeline_shadow").cloned()),
-                    None,
-                    true,
-                ),
+                "cf_O_eyeline" if is_kage => {
+                    let me_kage_tex = find_char_me_tex(&mat_clean, "MainTex");
+                    let def_alpha = if me_kage_tex.is_some() { 1.0 } else { 0.75 };
+                    (
+                        4,
+                        find_char_me_color(&mat_clean, "Color", [1.0, 1.0, 1.0, def_alpha]),
+                        skin_sub,
+                        skin_sub,
+                        me_kage_tex.or_else(|| self.face_textures.get("eyeline_shadow").cloned()),
+                        None,
+                        true,
+                    )
+                }
                 "cf_O_eyeline" => (
                     4,
                     find_char_me_color(&mat_clean, "Color", card.custom.face.eyeline_color),
@@ -4006,7 +4267,7 @@ impl RigAssets {
                             alpha_mask_path: find_char_me_tex(&mat_base, "HairGloss")
                                 .or_else(|| m.meta.textures.get("_HairGloss").and_then(|x| x.clone()))
                                 .or_else(|| self.face_textures.get("hair_gloss").cloned()),
-                            overlay_tex_path: normal_tex,
+                            overlay_tex_path: None,
                             alpha_mask_chan: 0,
                             double_sided: true,
                             alpha_layer: 5,
@@ -4563,8 +4824,18 @@ impl RigAssets {
             } else {
                 push_cloth(&mut out, "cloth_8", 8, c.parts.get(8), clothes_state[8], false, None, 0);
             }
-            if body_visible && body_out_end > body_out_start && (clothes_state[0] < 3 || (!top_hides_bra && clothes_state[2] < 3)) {
-                Self::tuck_body_under_clothes(&mut out, body_out_start..body_out_end, &self.base.body_meshes, clothes_out_start, char_scale);
+            let tuck_top = clothes_state[0] == 0;
+            let tuck_bra = !top_hides_bra && clothes_state[2] == 0;
+            if body_visible && body_out_end > body_out_start && (tuck_top || tuck_bra) {
+                Self::tuck_body_under_clothes(
+                    &mut out,
+                    body_out_start..body_out_end,
+                    body_meshes,
+                    clothes_out_start,
+                    char_scale,
+                    tuck_top,
+                    tuck_bra,
+                );
             }
             if clothes_state[0] == 0 && !top_hides_bot && clothes_state[1] < 3 {
                 Self::tuck_skirt_under_outer_top(&mut out, clothes_out_start, char_scale);
@@ -4859,7 +5130,7 @@ impl RigAssets {
                                 mask_tex_path: mask_tex,
                                 detail_tex_path: detail_tex,
                                 alpha_mask_path: hg_tex,
-                                overlay_tex_path: normal_tex,
+                                overlay_tex_path: None,
                                 alpha_mask_chan: 0,
                                 double_sided: true,
                                 alpha_layer: 6,
@@ -4990,36 +5261,75 @@ impl RigAssets {
         body_meshes: &[LoadedMesh],
         clothes_start: usize,
         char_scale: f32,
+        tuck_top: bool,
+        tuck_bra: bool,
     ) {
-        let cell = 0.025 * char_scale;
+        let cell = 0.032 * char_scale;
+        let inv_cell = 1.0 / cell;
         let min_clearance = 0.0055 * char_scale;
         let max_inset = 0.016 * char_scale;
         let max_tan2 = (0.018 * char_scale) * (0.018 * char_scale);
         let n_proj_min = -0.022 * char_scale;
         let n_proj_max = 0.025 * char_scale;
-        let mut grid: HashMap<(i32, i32), Vec<(Vec3, Vec3)>> = HashMap::new();
+
+        let mut raw_pts: Vec<(Vec3, Vec3)> = Vec::new();
+        let mut bb_min = Vec3::splat(f32::INFINITY);
+        let mut bb_max = Vec3::splat(f32::NEG_INFINITY);
         for sm in &out[clothes_start..] {
             if sm.transparent_overlay || sm.kind != 0 {
                 continue;
             }
-            if !(sm.name.starts_with("cloth_0_")
+            let is_top_mesh = sm.name.starts_with("cloth_0_")
                 || sm.name.starts_with("top_sub_0_")
-                || sm.name.starts_with("top_sub_1_")
-                || sm.name.starts_with("cloth_2_"))
-            {
+                || sm.name.starts_with("top_sub_1_");
+            let is_bra_mesh = sm.name.starts_with("cloth_2_");
+            if !((tuck_top && is_top_mesh) || (tuck_bra && is_bra_mesh)) {
                 continue;
             }
+            raw_pts.reserve(sm.vertices.len());
             for v in &sm.vertices {
                 let p = Vec3::from(v.position);
                 let n = Vec3::from(v.normal).normalize_or_zero();
-                let gx = (p.x / cell).floor() as i32;
-                let gy = (p.y / cell).floor() as i32;
-                grid.entry((gx, gy)).or_default().push((p, n));
+                bb_min = bb_min.min(p);
+                bb_max = bb_max.max(p);
+                raw_pts.push((p, n));
             }
         }
-        if grid.is_empty() {
+        if raw_pts.is_empty() {
             return;
         }
+        // Dense CSR 3D grid over the cloth AABB: zero SipHash calls, cache-local linear slices!
+        let g_min_x = (bb_min.x * inv_cell).floor() as i32;
+        let g_min_y = (bb_min.y * inv_cell).floor() as i32;
+        let g_min_z = (bb_min.z * inv_cell).floor() as i32;
+        let nx = (((bb_max.x * inv_cell).floor() as i32 - g_min_x + 1).max(1) as usize).min(128);
+        let ny = (((bb_max.y * inv_cell).floor() as i32 - g_min_y + 1).max(1) as usize).min(128);
+        let nz = (((bb_max.z * inv_cell).floor() as i32 - g_min_z + 1).max(1) as usize).min(128);
+        let total_cells = nx * ny * nz;
+        let mut counts = vec![0u32; total_cells + 1];
+        for &(p, _) in &raw_pts {
+            let ix = ((p.x * inv_cell).floor() as i32 - g_min_x).clamp(0, nx as i32 - 1) as usize;
+            let iy = ((p.y * inv_cell).floor() as i32 - g_min_y).clamp(0, ny as i32 - 1) as usize;
+            let iz = ((p.z * inv_cell).floor() as i32 - g_min_z).clamp(0, nz as i32 - 1) as usize;
+            counts[(ix * ny + iy) * nz + iz + 1] += 1;
+        }
+        for i in 1..=total_cells {
+            counts[i] += counts[i - 1];
+        }
+        let mut cursor = counts[..total_cells].to_vec();
+        let mut sorted_pts = vec![(Vec3::ZERO, Vec3::ZERO); raw_pts.len()];
+        for &(p, n) in &raw_pts {
+            let ix = ((p.x * inv_cell).floor() as i32 - g_min_x).clamp(0, nx as i32 - 1) as usize;
+            let iy = ((p.y * inv_cell).floor() as i32 - g_min_y).clamp(0, ny as i32 - 1) as usize;
+            let iz = ((p.z * inv_cell).floor() as i32 - g_min_z).clamp(0, nz as i32 - 1) as usize;
+            let cidx = (ix * ny + iy) * nz + iz;
+            let dst = cursor[cidx] as usize;
+            cursor[cidx] += 1;
+            sorted_pts[dst] = (p, n);
+        }
+
+        let query_min = bb_min - Vec3::splat(cell);
+        let query_max = bb_max + Vec3::splat(cell);
         for (bi, sm) in out[body_range].iter_mut().enumerate() {
             let Some(bm) = body_meshes.get(bi) else {
                 continue;
@@ -5029,12 +5339,16 @@ impl RigAssets {
                 .bone_names
                 .iter()
                 .map(|bn| {
-                    bn.contains("bust")
-                        || bn.contains("spine")
-                        || bn.contains("bnip")
-                        || bn.contains("shoulder")
-                        || bn.contains("arm00")
-                        || bn.contains("waist")
+                    if tuck_top {
+                        bn.contains("bust")
+                            || bn.contains("spine")
+                            || bn.contains("bnip")
+                            || bn.contains("shoulder")
+                            || bn.contains("arm00")
+                            || bn.contains("waist")
+                    } else {
+                        bn.contains("bust") || bn.contains("bnip")
+                    }
                 })
                 .collect();
             for (vi, sv) in bm.vertices.iter().enumerate() {
@@ -5049,25 +5363,49 @@ impl RigAssets {
                     continue;
                 }
                 let p = Vec3::from(sm.vertices[vi].position);
+                if p.x < query_min.x
+                    || p.x > query_max.x
+                    || p.y < query_min.y
+                    || p.y > query_max.y
+                    || p.z < query_min.z
+                    || p.z > query_max.z
+                {
+                    continue;
+                }
                 let n = Vec3::from(sm.vertices[vi].normal).normalize_or_zero();
-                let gx = (p.x / cell).floor() as i32;
-                let gy = (p.y / cell).floor() as i32;
+                let gx = (p.x * inv_cell).floor() as i32 - g_min_x;
+                let gy = (p.y * inv_cell).floor() as i32 - g_min_y;
+                let gz = (p.z * inv_cell).floor() as i32 - g_min_z;
+                let x0 = (gx - 1).max(0) as usize;
+                let x1 = (gx + 1).min(nx as i32 - 1);
+                let y0 = (gy - 1).max(0) as usize;
+                let y1 = (gy + 1).min(ny as i32 - 1);
+                let z0 = (gz - 1).max(0) as usize;
+                let z1 = (gz + 1).min(nz as i32 - 1);
+                if x1 < x0 as i32 || y1 < y0 as i32 || z1 < z0 as i32 {
+                    continue;
+                }
                 let mut best_tan2 = max_tan2;
                 let mut best_depth = f32::INFINITY;
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        if let Some(pts) = grid.get(&(gx + dx, gy + dy)) {
-                            for &(q, nq) in pts {
-                                if n.dot(nq) <= 0.30 {
-                                    continue;
-                                }
-                                let d = q - p;
-                                let n_proj = d.dot(n);
-                                let tan2 = (d - n * n_proj).length_squared();
-                                if tan2 < best_tan2 && n_proj > n_proj_min && n_proj < n_proj_max {
-                                    best_tan2 = tan2;
-                                    best_depth = n_proj;
-                                }
+                for ix in x0..=(x1 as usize) {
+                    let x_off = ix * ny;
+                    for iy in y0..=(y1 as usize) {
+                        let xy_off = (x_off + iy) * nz;
+                        let start = counts[xy_off + z0] as usize;
+                        let end = counts[xy_off + (z1 as usize) + 1] as usize;
+                        for &(q, nq) in &sorted_pts[start..end] {
+                            if n.dot(nq) <= 0.30 {
+                                continue;
+                            }
+                            let d = q - p;
+                            let n_proj = d.dot(n);
+                            if n_proj <= n_proj_min || n_proj >= n_proj_max {
+                                continue;
+                            }
+                            let tan2 = (d - n * n_proj).length_squared();
+                            if tan2 < best_tan2 {
+                                best_tan2 = tan2;
+                                best_depth = n_proj;
                             }
                         }
                     }
@@ -5087,12 +5425,35 @@ impl RigAssets {
         clothes_start: usize,
         char_scale: f32,
     ) {
-        let cell = 0.030 * char_scale;
+        let mut sk_min = Vec3::splat(f32::INFINITY);
+        let mut sk_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut has_skirt = false;
+        for sm in &out[clothes_start..] {
+            if !sm.transparent_overlay && sm.kind == 0 && sm.name.starts_with("cloth_1_") {
+                has_skirt = true;
+                for v in &sm.vertices {
+                    let p = Vec3::from(v.position);
+                    sk_min = sk_min.min(p);
+                    sk_max = sk_max.max(p);
+                }
+            }
+        }
+        if !has_skirt {
+            return;
+        }
+        let cell = 0.055 * char_scale;
+        let inv_cell = 1.0 / cell;
         let min_clearance = 0.004 * char_scale;
         let max_tan2 = (0.026 * char_scale) * (0.026 * char_scale);
         let max_out = 0.045 * char_scale;
         let max_inset = 0.050 * char_scale;
-        let mut grid: HashMap<(i32, i32), Vec<(Vec3, Vec3)>> = HashMap::new();
+        // Only index outer-top points whose Y overlaps the skirt's vertical range (+ margin)!
+        let sk_y_min = sk_min.y - cell;
+        let sk_y_max = sk_max.y + cell;
+
+        let mut raw_pts: Vec<(Vec3, Vec3)> = Vec::new();
+        let mut bb_min = Vec3::splat(f32::INFINITY);
+        let mut bb_max = Vec3::splat(f32::NEG_INFINITY);
         for sm in &out[clothes_start..] {
             if sm.transparent_overlay || sm.kind != 0 {
                 continue;
@@ -5104,8 +5465,10 @@ impl RigAssets {
             {
                 continue;
             }
-            let push_pt = |grid: &mut HashMap<(i32, i32), Vec<(Vec3, Vec3)>>, p: Vec3, n: Vec3| {
-                // Keep outer wall points whose normal points radially outward (and not downward hem/pocket lips)
+            let mut push_pt = |p: Vec3, n: Vec3| {
+                if p.y < sk_y_min || p.y > sk_y_max {
+                    return;
+                }
                 let n_len = n.length();
                 if n_len < 1e-4
                     || n.y <= -0.35 * n_len
@@ -5113,47 +5476,107 @@ impl RigAssets {
                 {
                     return;
                 }
-                let gx = (p.x / cell).floor() as i32;
-                let gy = (p.y / cell).floor() as i32;
-                grid.entry((gx, gy)).or_default().push((p, n));
+                bb_min = bb_min.min(p);
+                bb_max = bb_max.max(p);
+                raw_pts.push((p, n));
             };
             for v in &sm.vertices {
-                push_pt(&mut grid, Vec3::from(v.position), Vec3::from(v.normal).normalize_or_zero());
+                push_pt(Vec3::from(v.position), Vec3::from(v.normal).normalize_or_zero());
             }
             for tri in sm.indices.chunks_exact(3) {
                 let (a, b, c) = (&sm.vertices[tri[0] as usize], &sm.vertices[tri[1] as usize], &sm.vertices[tri[2] as usize]);
                 let (pa, pb, pc) = (Vec3::from(a.position), Vec3::from(b.position), Vec3::from(c.position));
+                let max_y = pa.y.max(pb.y).max(pc.y);
+                let min_y = pa.y.min(pb.y).min(pc.y);
+                if max_y < sk_y_min || min_y > sk_y_max {
+                    continue;
+                }
                 let (na, nb, nc) = (Vec3::from(a.normal), Vec3::from(b.normal), Vec3::from(c.normal));
-                push_pt(&mut grid, (pa + pb + pc) / 3.0, (na + nb + nc).normalize_or_zero());
-                push_pt(&mut grid, (pa + pb) * 0.5, (na + nb).normalize_or_zero());
-                push_pt(&mut grid, (pb + pc) * 0.5, (nb + nc).normalize_or_zero());
-                push_pt(&mut grid, (pc + pa) * 0.5, (nc + na).normalize_or_zero());
+                push_pt((pa + pb + pc) / 3.0, (na + nb + nc).normalize_or_zero());
+                push_pt((pa + pb) * 0.5, (na + nb).normalize_or_zero());
+                push_pt((pb + pc) * 0.5, (nb + nc).normalize_or_zero());
+                push_pt((pc + pa) * 0.5, (nc + na).normalize_or_zero());
             }
         }
-        if grid.is_empty() {
+        if raw_pts.is_empty() {
             return;
         }
+        let g_min_x = (bb_min.x * inv_cell).floor() as i32;
+        let g_min_y = (bb_min.y * inv_cell).floor() as i32;
+        let g_min_z = (bb_min.z * inv_cell).floor() as i32;
+        let nx = (((bb_max.x * inv_cell).floor() as i32 - g_min_x + 1).max(1) as usize).min(128);
+        let ny = (((bb_max.y * inv_cell).floor() as i32 - g_min_y + 1).max(1) as usize).min(128);
+        let nz = (((bb_max.z * inv_cell).floor() as i32 - g_min_z + 1).max(1) as usize).min(128);
+        let total_cells = nx * ny * nz;
+        let mut counts = vec![0u32; total_cells + 1];
+        for &(p, _) in &raw_pts {
+            let ix = ((p.x * inv_cell).floor() as i32 - g_min_x).clamp(0, nx as i32 - 1) as usize;
+            let iy = ((p.y * inv_cell).floor() as i32 - g_min_y).clamp(0, ny as i32 - 1) as usize;
+            let iz = ((p.z * inv_cell).floor() as i32 - g_min_z).clamp(0, nz as i32 - 1) as usize;
+            counts[(ix * ny + iy) * nz + iz + 1] += 1;
+        }
+        for i in 1..=total_cells {
+            counts[i] += counts[i - 1];
+        }
+        let mut cursor = counts[..total_cells].to_vec();
+        let mut sorted_pts = vec![(Vec3::ZERO, Vec3::ZERO); raw_pts.len()];
+        for &(p, n) in &raw_pts {
+            let ix = ((p.x * inv_cell).floor() as i32 - g_min_x).clamp(0, nx as i32 - 1) as usize;
+            let iy = ((p.y * inv_cell).floor() as i32 - g_min_y).clamp(0, ny as i32 - 1) as usize;
+            let iz = ((p.z * inv_cell).floor() as i32 - g_min_z).clamp(0, nz as i32 - 1) as usize;
+            let cidx = (ix * ny + iy) * nz + iz;
+            let dst = cursor[cidx] as usize;
+            cursor[cidx] += 1;
+            sorted_pts[dst] = (p, n);
+        }
+
+        let query_min = bb_min - Vec3::splat(cell);
+        let query_max = bb_max + Vec3::splat(cell);
         for sm in &mut out[clothes_start..] {
             if sm.transparent_overlay || sm.kind != 0 || !sm.name.starts_with("cloth_1_") {
                 continue;
             }
             for v in &mut sm.vertices {
                 let p = Vec3::from(v.position);
-                let gx = (p.x / cell).floor() as i32;
-                let gy = (p.y / cell).floor() as i32;
+                if p.x < query_min.x
+                    || p.x > query_max.x
+                    || p.y < query_min.y
+                    || p.y > query_max.y
+                    || p.z < query_min.z
+                    || p.z > query_max.z
+                {
+                    continue;
+                }
+                let gx = (p.x * inv_cell).floor() as i32 - g_min_x;
+                let gy = (p.y * inv_cell).floor() as i32 - g_min_y;
+                let gz = (p.z * inv_cell).floor() as i32 - g_min_z;
+                let x0 = (gx - 1).max(0) as usize;
+                let x1 = (gx + 1).min(nx as i32 - 1);
+                let y0 = (gy - 1).max(0) as usize;
+                let y1 = (gy + 1).min(ny as i32 - 1);
+                let z0 = (gz - 1).max(0) as usize;
+                let z1 = (gz + 1).min(nz as i32 - 1);
+                if x1 < x0 as i32 || y1 < y0 as i32 || z1 < z0 as i32 {
+                    continue;
+                }
                 let mut best_nq = Vec3::ZERO;
                 let mut best_out = -f32::INFINITY;
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        if let Some(pts) = grid.get(&(gx + dx, gy + dy)) {
-                            for &(q, nq) in pts {
-                                let d = p - q;
-                                let out_dist = d.dot(nq);
-                                let tan2 = (d - nq * out_dist).length_squared();
-                                if tan2 < max_tan2 && out_dist > -min_clearance && out_dist < max_out && out_dist > best_out {
-                                    best_nq = nq;
-                                    best_out = out_dist;
-                                }
+                for ix in x0..=(x1 as usize) {
+                    let x_off = ix * ny;
+                    for iy in y0..=(y1 as usize) {
+                        let xy_off = (x_off + iy) * nz;
+                        let start = counts[xy_off + z0] as usize;
+                        let end = counts[xy_off + (z1 as usize) + 1] as usize;
+                        for &(q, nq) in &sorted_pts[start..end] {
+                            let d = p - q;
+                            let out_dist = d.dot(nq);
+                            if out_dist <= -min_clearance || out_dist >= max_out || out_dist <= best_out {
+                                continue;
+                            }
+                            let tan2 = (d - nq * out_dist).length_squared();
+                            if tan2 < max_tan2 {
+                                best_nq = nq;
+                                best_out = out_dist;
                             }
                         }
                     }
@@ -5211,6 +5634,7 @@ mod tests {
             parts,
             textures: HashMap::new(),
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         let rig = RigAssets::load_from_response(&resp).expect("RigAssets should load");
@@ -5300,6 +5724,7 @@ mod tests {
             parts,
             textures: HashMap::new(),
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         let rig = RigAssets::load_from_response(&resp).unwrap();
@@ -5440,6 +5865,7 @@ mod tests {
             parts,
             textures,
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         let rig = RigAssets::load_from_response(&resp).unwrap();
@@ -5581,6 +6007,7 @@ mod tests {
             parts,
             textures: HashMap::new(),
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         let rig = RigAssets::load_from_response(&resp).unwrap();
@@ -5652,6 +6079,7 @@ mod tests {
             parts,
             textures: HashMap::new(),
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         let rig = RigAssets::load_from_response(&resp).unwrap();
@@ -5775,6 +6203,7 @@ mod tests {
             parts,
             textures: HashMap::new(),
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         let rig = RigAssets::load_from_response(&resp).unwrap();
@@ -5910,6 +6339,7 @@ mod tests {
             parts: HashMap::new(),
             textures: HashMap::new(),
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         let mut base_cache = None;
@@ -5965,6 +6395,7 @@ mod tests {
                 parts: HashMap::new(),
                 textures: HashMap::new(),
                 warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
             };
             let rig = RigAssets::load_from_response_cached(&resp, &mut base_cache, &mut part_cache).unwrap();
@@ -6016,6 +6447,7 @@ mod tests {
                     parts,
                     textures: HashMap::new(),
                     warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
                 };
                 let rig = RigAssets::load_from_response_cached(&resp, &mut base_cache, &mut part_cache).unwrap();
@@ -6192,12 +6624,13 @@ mod tests {
             0,
             &mut out_map,
         );
-        // N_move[0]: pos should be authored [0,0,0.12] + add_pos [0.02,0,0] = [0.02, 0, 0.12]
+        // Koikatsu UpdateAccessoryMoveFromInfo overwrites N_move[0]'s authored local TRS directly:
+        // pos = move_trs.0 = [0.02, 0, 0], scale = move_trs.2 = 2.0 (authored [0,0,0.12] / 1.5 replaced).
         let p0 = world_vec[0].transform_point3(Vec3::ZERO);
-        assert!((p0 - Vec3::new(0.02, 0.0, 0.12)).length() < 1e-4, "p0 mismatch: {p0:?}");
-        // N_move[0] scale is 1.5 * 2.0 = 3.0; ChildA local pos y=0.05 -> world y=0.15
+        assert!((p0 - Vec3::new(0.02, 0.0, 0.0)).length() < 1e-4, "p0 mismatch: {p0:?}");
+        // N_move[0] scale is 2.0; ChildA local pos y=0.05 -> world y=0.10
         let p1 = world_vec[1].transform_point3(Vec3::ZERO);
-        assert!((p1 - Vec3::new(0.02, 0.15, 0.12)).length() < 1e-4, "p1 mismatch: {p1:?}");
+        assert!((p1 - Vec3::new(0.02, 0.10, 0.0)).length() < 1e-4, "p1 mismatch: {p1:?}");
         // Duplicate N_move[2] must NOT have move_trs applied a second time, and world_vec[2] != world_vec[0]
         assert!(world_vec[2].transform_point3(Vec3::ZERO).distance(p0) > 0.05);
         assert!((out_map["N_move"].transform_point3(Vec3::ZERO) - p0).length() < 1e-4);
@@ -6379,6 +6812,7 @@ mod tests {
                     ("sunburn".to_string(), "cache/textures/cf_t_sunburn_00.png".to_string()),
                 ]),
                 warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
             };
             let rig = RigAssets::load_from_response(&resp).expect("rig loads");
@@ -6411,6 +6845,7 @@ mod tests {
                 ksox_cached_paths: HashMap::new(),
                 ksox_coord_cached_paths: HashMap::new(),
                 abm_bone_data: HashMap::new(),
+                uncensor_body_guid: None,
             };
             card.custom.body.paint_id[0] = 5;
             card.custom.body.paint_layout_id[0] = 16;
@@ -6477,6 +6912,7 @@ mod tests {
             parts: HashMap::new(),
             textures: HashMap::new(),
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         resp.textures.insert("underhair".to_string(), uh_tex.to_string_lossy().into_owned());
@@ -6536,6 +6972,7 @@ mod tests {
             parts,
             textures: HashMap::new(),
             warnings: Vec::new(),
+            uncensors: Vec::new(),
             error: None,
         };
         let rig = RigAssets::load_from_response(&resp).unwrap();
@@ -6704,6 +7141,7 @@ mod tests {
             ksox_cached_paths: HashMap::new(),
             ksox_coord_cached_paths: HashMap::new(),
             abm_bone_data: HashMap::new(),
+            uncensor_body_guid: None,
         };
         let bad_sub = RenderSubmesh {
             name: "nan_mesh_audit_test".to_string(),
@@ -6767,6 +7205,7 @@ mod tests {
             ksox_cached_paths: HashMap::new(),
             ksox_coord_cached_paths: HashMap::new(),
             abm_bone_data: HashMap::new(),
+            uncensor_body_guid: None,
         };
         let tmp_cache = std::env::temp_dir().join("koirustsu_test_ksox_cache");
         let me_tex = fake_card.ensure_me_textures_cached(&tmp_cache);
@@ -7463,6 +7902,154 @@ mod tests {
         }
         let audit = rig.audit_loaded_character(&card, 0, &resp.warnings, &rig.build_render_meshes(&card, 0, &card.status.clothes_state, true, card.status.shoes_type, true, true, &pose, &me_tex));
         println!("Mina audit: {audit:?}");
+    }
+
+    #[test]
+    fn test_five_bugfixes_rena_android21_arfoire_uncensor_mouth() {
+        use crate::card::{load_card, FACE_SHAPE_NAMES};
+        use std::path::{Path, PathBuf};
+
+        // 1. Unit checks that run even without E:\koikatsu:
+        // (a) SliderUnlocker full-span extrapolation on AnmKey
+        let keys = vec![
+            AnmKey { id: 0, pos: [0.0, -0.0013, 0.0], rot: [0.0, 0.0, 10.0], scale: [1.0, 1.0, 1.0] },
+            AnmKey { id: 1, pos: [0.0, -0.00146, 0.0], rot: [0.0, 0.0, 9.0], scale: [1.0, 1.0, 1.0] },
+            AnmKey { id: 24, pos: [0.0, -0.0150, 0.0], rot: [0.0, 0.0, 350.0], scale: [1.0, 1.0, 1.0] },
+        ];
+        let (p_ext, r_ext, _) = RigAssets::sample_anm_key_for_bone("cf_J_Eye08_s_L", &keys, -0.40);
+        let expected_y = -0.0013 + (-0.0150 - (-0.0013)) * (-0.40);
+        assert!((p_ext.y - expected_y).abs() < 1e-5, "SliderUnlocker full-span pos.y mismatch: got {} vs {}", p_ext.y, expected_y);
+        assert!((r_ext.z - 18.0).abs() < 1e-3, "SliderUnlocker rot.z mismatch: got {}", r_ext.z);
+        // Excluded bone keeps clamped rotation
+        let (_, r_clamped, _) = RigAssets::sample_anm_key_for_bone("cf_J_MayuTip_s_L", &keys, -0.40);
+        assert!((r_clamped.z - 10.0).abs() < 1e-3, "MayuTip rot must stay clamped on extrapolation");
+
+        // (b) Koikatsu Eyes labels & 43 MouthCtrl patterns
+        assert_eq!(FACE_SHAPE_NAMES[24], "Eyelid Shape 1 (Upper)");
+        assert_eq!(FACE_SHAPE_NAMES[27], "Eyelid Shape 1 (Lower)");
+        assert_eq!(FACE_SHAPE_NAMES[37], "Outer Eye Corner Height");
+        assert_eq!(MOUTH_PATTERNS.len(), 43);
+        assert_eq!(MOUTH_PATTERNS[0].tooth, ("_def_cl", "_def_op"));
+        assert_eq!(MOUTH_PATTERNS[26].tooth, ("_def_cl", "_a_l_op"));
+
+        // 2. Real-card integration checks when E:\koikatsu is available:
+        let abdata = PathBuf::from(r"E:\koikatsu\abdata");
+        if !abdata.exists() {
+            return;
+        }
+        let worker = crate::backend::BackendWorker::spawn(
+            "python".into(),
+            PathBuf::from("python/kk_backend.py"),
+            abdata,
+            PathBuf::from("cache"),
+        );
+        let fetch = |seq: u64, cp: &str| {
+            let mut card = load_card(Path::new(cp)).unwrap();
+            let me_tex = card.ensure_me_textures_cached(Path::new("cache"));
+            let cidx = (card.status.coordinate_type as usize).min(card.coordinates.len().saturating_sub(1));
+            worker.send(crate::backend::build_request(&card, cidx, seq));
+            let resp = loop {
+                match worker.res_rx.recv().unwrap() {
+                    crate::backend::BackendMsg::Ready(r) => break r,
+                    crate::backend::BackendMsg::Error(e) => panic!("backend err: {e}"),
+                    _ => {}
+                }
+            };
+            let rig = RigAssets::load_from_response(&resp).unwrap();
+            (card, me_tex, cidx, resp, rig)
+        };
+
+        let base_pose = PoseParams {
+            animate: false,
+            enable_breast_physics: false,
+            enable_hair_physics: false,
+            eye_open: 1.0,
+            mouth_open: 0.0,
+            ..Default::default()
+        };
+
+        // Bug 1 + Bug 4: Aihara Rena bra:shift must NOT dent body chest vertices vs bra:off, and uncensor body loads
+        let rena_p = r"E:\koikatsu\UserData\chara\female\delinquent.png";
+        if Path::new(rena_p).exists() {
+            let (card, me_tex, _cidx, resp, rig) = fetch(1, rena_p);
+            assert!(!resp.uncensors.is_empty(), "Installed female uncensors must be indexed");
+            let mut st_off = [3u8; 9];
+            st_off[2] = 3; // top:off, bra:off
+            let mut st_shift = [3u8; 9];
+            st_shift[2] = 1; // top:off, bra:shift
+            let subs_off = rig.build_render_meshes(&card, 0, &st_off, true, 0, true, true, &base_pose, &me_tex);
+            let subs_shift = rig.build_render_meshes(&card, 0, &st_shift, true, 0, true, true, &base_pose, &me_tex);
+            let body_off = subs_off.iter().find(|s| s.name == "o_body_a").unwrap();
+            let body_shift = subs_shift.iter().find(|s| s.name == "o_body_a").unwrap();
+            assert!(body_off.vertices.len() > 8500, "Uncensor female o_body_a expected (>8500 verts), got {}", body_off.vertices.len());
+            assert!(body_off.mask_tex_path.is_some(), "Body ColorMask (cf_body_00_mc) must be bound");
+            let max_diff = body_off
+                .vertices
+                .iter()
+                .zip(body_shift.vertices.iter())
+                .map(|(a, b)| Vec3::from(a.position).distance(Vec3::from(b.position)))
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "bra:shift must not dent o_body_a chest vertices vs bra:off (max_diff={max_diff})");
+        }
+
+        // Bug 2: Android 21 hair accessory 40187 N_move overwrite (hair hangs down around head, not thrown backwards)
+        let a21_p = r"E:\koikatsu\UserData\chara\female\ModPack\Evaan\Koikatu_F_20211121070343216_Android 21_Evaan.png";
+        if Path::new(a21_p).exists() {
+            let (card, me_tex, _cidx, _resp, rig) = fetch(2, a21_p);
+            let subs = rig.build_render_meshes(&card, 0, &card.status.clothes_state, true, 0, true, true, &base_pose, &me_tex);
+            let head_face = subs.iter().find(|s| s.name == "cf_O_face").unwrap();
+            let face_y = head_face.vertices.iter().map(|v| v.position[1]).sum::<f32>() / head_face.vertices.len() as f32;
+            let hair_acc: Vec<_> = subs.iter().filter(|s| s.name.starts_with("acc_1_")).collect();
+            assert!(!hair_acc.is_empty(), "Android 21 acc_1 hair expected");
+            let max_hair_y = hair_acc
+                .iter()
+                .flat_map(|s| s.vertices.iter().map(|v| v.position[1]))
+                .fold(f32::MIN, f32::max);
+            let min_hair_y = hair_acc
+                .iter()
+                .flat_map(|s| s.vertices.iter().map(|v| v.position[1]))
+                .fold(f32::MAX, f32::min);
+            // When thrown backwards (+90 deg double rotation), hair shot >0.35m above face_y and didn't reach below face_y.
+            assert!(
+                min_hair_y < face_y - 0.10 && max_hair_y < face_y + 0.30,
+                "Android 21 hair misaligned: face_y={face_y:.3}, hair_y=[{min_hair_y:.3}..{max_hair_y:.3}]"
+            );
+        }
+
+        // Bug 3 + Bug 5: Arfoire cf_m_eyeline_kage full opacity + Mouth Pattern 0 vs 26 tooth difference
+        let arf_p = r"E:\koikatsu\UserData\chara\female\ModPack\Evaan\Koikatu_F_20200606203711020_Arfoire_Evaan.png";
+        if Path::new(arf_p).exists() {
+            let (card, me_tex, _cidx, _resp, rig) = fetch(3, arf_p);
+            let subs = rig.build_render_meshes(&card, 0, &card.status.clothes_state, true, 0, true, true, &base_pose, &me_tex);
+            let kage = subs
+                .iter()
+                .find(|s| s.name == "cf_O_eyeline" && s.main_tex_path.as_deref().is_some_and(|p| p.contains("_me_")))
+                .expect("Arfoire ME cf_m_eyeline_kage submesh expected");
+            assert!(
+                (kage.base_color[3] - 1.0).abs() < 1e-4,
+                "Arfoire ME cf_m_eyeline_kage must render at full 1.0 alpha, got {}",
+                kage.base_color[3]
+            );
+
+            // Mouth Pattern 0 (Default open) vs Pattern 26 (A Large open) must produce distinct tooth geometry
+            let mut p0 = base_pose.clone();
+            p0.mouth_ptn = 0;
+            p0.mouth_open = 1.0;
+            let mut p26 = base_pose.clone();
+            p26.mouth_ptn = 26;
+            p26.mouth_open = 1.0;
+            let s0 = rig.build_render_meshes(&card, 0, &card.status.clothes_state, true, 0, true, true, &p0, &me_tex);
+            let s26 = rig.build_render_meshes(&card, 0, &card.status.clothes_state, true, 0, true, true, &p26, &me_tex);
+            let t0 = s0.iter().find(|s| s.name == "cf_O_tooth").unwrap();
+            let t26 = s26.iter().find(|s| s.name == "cf_O_tooth").unwrap();
+            let tooth_diff = t0
+                .vertices
+                .iter()
+                .zip(t26.vertices.iter())
+                .map(|(a, b)| Vec3::from(a.position).distance(Vec3::from(b.position)))
+                .fold(0.0f32, f32::max);
+            assert!(tooth_diff > 0.002, "Mouth pattern 0 vs 26 must deform cf_O_tooth differently (diff={tooth_diff})");
+        }
     }
 
 }

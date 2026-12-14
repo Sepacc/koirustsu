@@ -9,6 +9,8 @@ mod pose;
 mod procedural;
 mod renderer;
 mod rig;
+#[cfg(test)]
+mod perf_bench;
 
 use app::KoiRustsuApp;
 use eframe::egui;

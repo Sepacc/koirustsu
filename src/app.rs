@@ -71,64 +71,85 @@ struct CopyAccessoriesModal {
 }
 
 #[derive(Default)]
-struct ItemNameCatalog {
-    vanilla_names: HashMap<(i32, i32), String>,
-    vanilla_top_kind: HashMap<i32, i32>,
-    mod_names: HashMap<(String, i32, i32), String>,
-    mod_top_kind: HashMap<(String, i32, i32), i32>,
+pub(crate) struct ItemNameCatalog {
+    pub(crate) vanilla_names: HashMap<(i32, i32), String>,
+    pub(crate) vanilla_top_kind: HashMap<i32, i32>,
+    pub(crate) mod_names: HashMap<(String, i32, i32), String>,
+    pub(crate) mod_top_kind: HashMap<(String, i32, i32), i32>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StrOrInt {
+    Str(String),
+    Int(i64),
+}
+
+impl StrOrInt {
+    fn as_i32(&self) -> Option<i32> {
+        match self {
+            StrOrInt::Str(s) => s.trim().parse::<i32>().ok(),
+            StrOrInt::Int(n) => Some(*n as i32),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MinimalCatalogRow {
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "Kind", default)]
+    kind: Option<StrOrInt>,
+}
+
+#[derive(serde::Deserialize)]
+struct MinimalVanillaCatalog {
+    #[serde(default)]
+    categories: HashMap<String, HashMap<String, MinimalCatalogRow>>,
+}
+
+#[derive(serde::Deserialize)]
+struct MinimalModCatalog {
+    #[serde(default)]
+    mods: HashMap<String, HashMap<String, HashMap<String, MinimalCatalogRow>>>,
 }
 
 impl ItemNameCatalog {
-    fn load(cache_dir: &Path) -> Self {
+    pub(crate) fn load(cache_dir: &Path) -> Self {
         let mut out = Self::default();
-        if let Ok(text) = std::fs::read_to_string(cache_dir.join("catalog.json")) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(cats) = v.get("categories").and_then(|x| x.as_object()) {
-                    for (cat_s, items_v) in cats {
-                        let Ok(cat_no) = cat_s.parse::<i32>() else { continue };
-                        let Some(items) = items_v.as_object() else { continue };
-                        for (id_s, row) in items {
-                            let Ok(item_id) = id_s.parse::<i32>() else { continue };
-                            if let Some(name) = row.get("Name").and_then(|x| x.as_str()) {
-                                let clean = if name == "なし" { "None" } else { name };
-                                out.vanilla_names.insert((cat_no, item_id), clean.to_string());
-                            }
-                            if cat_no == 105 {
-                                if let Some(kind) = row
-                                    .get("Kind")
-                                    .and_then(|x| x.as_str().and_then(|s| s.parse::<i32>().ok()).or_else(|| x.as_i64().map(|n| n as i32)))
-                                {
-                                    out.vanilla_top_kind.insert(item_id, kind);
-                                }
+        if let Ok(bytes) = std::fs::read(cache_dir.join("catalog.json")) {
+            if let Ok(parsed) = serde_json::from_slice::<MinimalVanillaCatalog>(&bytes) {
+                for (cat_s, items) in parsed.categories {
+                    let Ok(cat_no) = cat_s.parse::<i32>() else { continue };
+                    for (id_s, row) in items {
+                        let Ok(item_id) = id_s.parse::<i32>() else { continue };
+                        if let Some(name) = row.name {
+                            let clean = if name == "なし" { "None".to_string() } else { name };
+                            out.vanilla_names.insert((cat_no, item_id), clean);
+                        }
+                        if cat_no == 105 {
+                            if let Some(kind) = row.kind.and_then(|k| k.as_i32()) {
+                                out.vanilla_top_kind.insert(item_id, kind);
                             }
                         }
                     }
                 }
             }
         }
-        if let Ok(text) = std::fs::read_to_string(cache_dir.join("mod_catalog.json")) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(mods) = v.get("mods").and_then(|x| x.as_object()) {
-                    for (mod_id, cats_v) in mods {
-                        let Some(cats) = cats_v.as_object() else { continue };
-                        for (cat_s, slots_v) in cats {
-                            let Ok(cat_no) = cat_s.parse::<i32>() else { continue };
-                            let Some(slots) = slots_v.as_object() else { continue };
-                            for (slot_s, row) in slots {
-                                let Ok(slot_id) = slot_s.parse::<i32>() else { continue };
-                                if let Some(name) = row.get("Name").and_then(|x| x.as_str()) {
-                                    let clean = if name == "なし" { "None" } else { name };
-                                    out.mod_names
-                                        .insert((mod_id.clone(), cat_no, slot_id), clean.to_string());
-                                }
-                                if cat_no == 105 {
-                                    if let Some(kind) = row
-                                        .get("Kind")
-                                        .and_then(|x| x.as_str().and_then(|s| s.parse::<i32>().ok()).or_else(|| x.as_i64().map(|n| n as i32)))
-                                    {
-                                        out.mod_top_kind
-                                            .insert((mod_id.clone(), cat_no, slot_id), kind);
-                                    }
+        if let Ok(bytes) = std::fs::read(cache_dir.join("mod_catalog.json")) {
+            if let Ok(parsed) = serde_json::from_slice::<MinimalModCatalog>(&bytes) {
+                for (mod_id, cats) in parsed.mods {
+                    for (cat_s, slots) in cats {
+                        let Ok(cat_no) = cat_s.parse::<i32>() else { continue };
+                        for (slot_s, row) in slots {
+                            let Ok(slot_id) = slot_s.parse::<i32>() else { continue };
+                            if let Some(name) = row.name {
+                                let clean = if name == "なし" { "None".to_string() } else { name };
+                                out.mod_names.insert((mod_id.clone(), cat_no, slot_id), clean);
+                            }
+                            if cat_no == 105 {
+                                if let Some(kind) = row.kind.and_then(|k| k.as_i32()) {
+                                    out.mod_top_kind.insert((mod_id.clone(), cat_no, slot_id), kind);
                                 }
                             }
                         }
@@ -387,6 +408,11 @@ pub struct KoiRustsuApp {
     config_brow_through_hair: bool,
     config_eyes_through_hair: bool,
     pushup_ui_is_top: bool,
+    eyeline_up_options: Vec<(i32, String)>,
+    eyeline_down_options: Vec<(i32, String)>,
+    eyeline_catalog_loaded: bool,
+    uncensor_override: Option<String>,
+    available_uncensors: Vec<crate::backend::UncensorEntry>,
 
     // Lighting & shader (Koikatsu Light Settings)
     light_xy: [f32; 2],
@@ -573,6 +599,7 @@ impl KoiRustsuApp {
             ksox_cached_paths: HashMap::new(),
             ksox_coord_cached_paths: HashMap::new(),
             abm_bone_data: HashMap::new(),
+            uncensor_body_guid: None,
         };
 
         let mut card = if initial_card_path.exists() {
@@ -619,7 +646,7 @@ impl KoiRustsuApp {
             shoes_type: card.status.shoes_type,
             eyebrow_ptn: card.status.eyebrow_ptn,
             eyes_ptn: card.status.eyes_ptn,
-            eye_open: card.status.eyes_open_max.clamp(0.1, 1.0),
+            eye_open: card.status.eyes_open_max.clamp(0.0, 1.0),
             auto_blink: card.status.eyes_blink,
             mouth_ptn: card.status.mouth_ptn,
             mouth_open: card.status.mouth_open_max,
@@ -676,6 +703,11 @@ impl KoiRustsuApp {
             config_brow_through_hair: true,
             config_eyes_through_hair: true,
             pushup_ui_is_top: init_pushup_top,
+            eyeline_up_options: Vec::new(),
+            eyeline_down_options: Vec::new(),
+            eyeline_catalog_loaded: false,
+            uncensor_override: None,
+            available_uncensors: Vec::new(),
             light_xy: [0.60, 0.25],
             shadow_type: 4,
             shadow_density: 74.0,
@@ -1016,7 +1048,7 @@ impl KoiRustsuApp {
                 self.shoes_type = c.status.shoes_type;
                 self.eyebrow_ptn = c.status.eyebrow_ptn;
                 self.eyes_ptn = c.status.eyes_ptn;
-                self.eye_open = c.status.eyes_open_max.clamp(0.1, 1.0);
+                self.eye_open = c.status.eyes_open_max.clamp(0.0, 1.0);
                 self.auto_blink = c.status.eyes_blink;
                 self.mouth_ptn = c.status.mouth_ptn;
                 self.mouth_open = c.status.mouth_open_max;
@@ -1111,7 +1143,10 @@ impl KoiRustsuApp {
         self.request_seq += 1;
         self.is_loading_assets = true;
         self.backend_status = "Loading Koikatsu assets...".into();
-        let req = build_request(&self.card, self.coord_idx, self.request_seq);
+        let mut req = build_request(&self.card, self.coord_idx, self.request_seq);
+        if let Some(ov) = &self.uncensor_override {
+            req.uncensor_body = Some(ov.clone());
+        }
         self.backend.send(req);
     }
 
@@ -1147,6 +1182,9 @@ impl KoiRustsuApp {
                                 self.camera.distance = (self.camera.distance * ratio).clamp(0.06, 8.0);
                             }
                             self.rig = Some(assets);
+                            if !resp.uncensors.is_empty() {
+                                self.available_uncensors = resp.uncensors;
+                            }
                             self.pending_audit_warnings = Some(resp.warnings);
                             self.backend_status = "Koikatsu abdata".into();
                             self.mesh_dirty = true;
@@ -1602,15 +1640,30 @@ impl KoiRustsuApp {
                         } else {
                             Color32::from_rgb(130, 150, 185)
                         };
-                        ui.label(
-                            RichText::new(format!(
+                        let avail_w = ui.available_width();
+                        if avail_w > 32.0 {
+                            let status_text = format!(
                                 "{}  •  {}",
                                 self.card.parameter.full_name(),
                                 self.backend_status
-                            ))
-                            .size(12.0)
-                            .color(pill_col),
-                        );
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(avail_w, ui.available_height()),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&status_text)
+                                                .size(12.0)
+                                                .color(pill_col),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&status_text);
+                                },
+                            );
+                        }
                     });
                 });
             });
@@ -1745,6 +1798,7 @@ impl KoiRustsuApp {
         let advanced_costumes_on = self.advanced_costumes;
         let advanced_filters_on = self.advanced_filters;
         let known_tags_snap = self.all_known_tags.clone();
+        let card_db_snap = self.card_db.clone();
 
         enum PendingAction {
             Primary(PathBuf),
@@ -2127,6 +2181,117 @@ impl KoiRustsuApp {
                 })
                 .auto_shrink([false, false])
                 .show_rows(ui, card_h, total_rows, |ui, row_range| {
+                    // Batch-fetch & parallel-decode any missing visible thumbnails in one shot!
+                    let mut missing_visible: Vec<(PathBuf, String, Option<Vec<u8>>)> = Vec::new();
+                    let mut seen_missing: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+                    for row_idx in row_range.clone() {
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(grid_items.len());
+                        for item in &grid_items[start..end] {
+                            match item {
+                                GridItem::Folder(fi) => {
+                                    if let Some(prev_path) = &direct_folders[*fi].preview_card_path {
+                                        if !b.thumbs.contains_key(prev_path) && seen_missing.insert(prev_path.clone()) {
+                                            let pkey = CardDatabase::normalize_path_key(prev_path);
+                                            let inline = b.entries
+                                                .iter()
+                                                .find(|c| &c.path == prev_path && !c.thumb_png.is_empty())
+                                                .map(|c| c.thumb_png.clone());
+                                            missing_visible.push((prev_path.clone(), pkey, inline));
+                                        }
+                                    }
+                                }
+                                GridItem::Entry(ci) => {
+                                    let entry = &b.entries[*ci];
+                                    if !b.thumbs.contains_key(&entry.path) && seen_missing.insert(entry.path.clone()) {
+                                        let inline = if !entry.thumb_png.is_empty() {
+                                            Some(entry.thumb_png.clone())
+                                        } else {
+                                            None
+                                        };
+                                        missing_visible.push((entry.path.clone(), entry.path_key.clone(), inline));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !missing_visible.is_empty() {
+                        let db_keys: Vec<String> = missing_visible
+                            .iter()
+                            .filter(|(_, _, inline)| inline.is_none())
+                            .map(|(_, pk, _)| pk.clone())
+                            .collect();
+                        let mut db_blobs = if !db_keys.is_empty() {
+                            card_db_snap
+                                .as_ref()
+                                .map(|db| db.load_thumbs_batch(kind, &db_keys))
+                                .unwrap_or_default()
+                        } else {
+                            HashMap::new()
+                        };
+                        let to_decode: Vec<(PathBuf, Vec<u8>)> = missing_visible
+                            .into_iter()
+                            .filter_map(|(path, pk, inline)| {
+                                inline.or_else(|| db_blobs.remove(&pk)).map(|bytes| (path, bytes))
+                            })
+                            .collect();
+                        let decoded: Vec<(PathBuf, egui::ColorImage)> = if to_decode.len() <= 2 {
+                            to_decode
+                                .into_iter()
+                                .filter_map(|(path, bytes)| {
+                                    let img = image::load_from_memory(&bytes).ok()?;
+                                    let rgba = img.into_rgba8();
+                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                                    Some((path, egui::ColorImage::from_rgba_unmultiplied(size, &rgba)))
+                                })
+                                .collect()
+                        } else {
+                            let n_workers = std::thread::available_parallelism()
+                                .map(|n| n.get().clamp(2, 8))
+                                .unwrap_or(4)
+                                .min(to_decode.len());
+                            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                            let slice = &to_decode;
+                            std::thread::scope(|scope| {
+                                let handles: Vec<_> = (0..n_workers)
+                                    .map(|_| {
+                                        let next_ref = &next_idx;
+                                        scope.spawn(move || {
+                                            let mut out = Vec::new();
+                                            loop {
+                                                let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                if i >= slice.len() {
+                                                    break;
+                                                }
+                                                let (ref path, ref bytes) = slice[i];
+                                                if let Ok(img) = image::load_from_memory(bytes) {
+                                                    let rgba = img.into_rgba8();
+                                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                                                    out.push((
+                                                        path.clone(),
+                                                        egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
+                                                    ));
+                                                }
+                                            }
+                                            out
+                                        })
+                                    })
+                                    .collect();
+                                let mut all = Vec::with_capacity(to_decode.len());
+                                for h in handles {
+                                    if let Ok(v) = h.join() {
+                                        all.extend(v);
+                                    }
+                                }
+                                all
+                            })
+                        };
+                        for (path, cimg) in decoded {
+                            let tex = ctx.load_texture(path.to_string_lossy(), cimg, egui::TextureOptions::LINEAR);
+                            b.thumbs.insert(path, tex);
+                        }
+                    }
+
                     for row_idx in row_range {
                         let start = row_idx * cols;
                         let end = (start + cols).min(grid_items.len());
@@ -2151,17 +2316,6 @@ impl KoiRustsuApp {
                                         );
 
                                         if let Some(prev_path) = &tile.preview_card_path {
-                                            if !b.thumbs.contains_key(prev_path) {
-                                                if let Some(ce) = b.entries.iter().find(|c| &c.path == prev_path) {
-                                                    if let Ok(img) = image::load_from_memory(&ce.thumb_png) {
-                                                        let rgba = img.to_rgba8();
-                                                        let size = [rgba.width() as usize, rgba.height() as usize];
-                                                        let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-                                                        let tex = ctx.load_texture(prev_path.to_string_lossy(), cimg, egui::TextureOptions::LINEAR);
-                                                        b.thumbs.insert(prev_path.clone(), tex);
-                                                    }
-                                                }
-                                            }
                                             if let Some(tex) = b.thumbs.get(prev_path) {
                                                 ui.painter().image(
                                                     tex.id(),
@@ -2245,20 +2399,6 @@ impl KoiRustsuApp {
                                         let entry = &b.entries[*ci];
                                         let is_active = !active_path_snap.is_empty()
                                             && active_path_snap == entry.path.to_string_lossy();
-
-                                        if !b.thumbs.contains_key(&entry.path) {
-                                            if let Ok(img) = image::load_from_memory(&entry.thumb_png) {
-                                                let rgba = img.to_rgba8();
-                                                let size = [rgba.width() as usize, rgba.height() as usize];
-                                                let cimg = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-                                                let tex = ctx.load_texture(
-                                                    entry.path.to_string_lossy(),
-                                                    cimg,
-                                                    egui::TextureOptions::LINEAR,
-                                                );
-                                                b.thumbs.insert(entry.path.clone(), tex);
-                                            }
-                                        }
 
                                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::click());
                                         let stroke = if is_active {
@@ -3449,62 +3589,318 @@ impl KoiRustsuApp {
         }
     }
 
+    fn ensure_eyeline_catalog_loaded(&mut self) {
+        if self.eyeline_catalog_loaded {
+            return;
+        }
+        let cat_path = self.cache_dir.join("catalog.json");
+        let Ok(txt) = std::fs::read_to_string(&cat_path) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            return;
+        };
+        let format_kk_name = |raw: &str, id: i32| -> String {
+            let trimmed = raw.trim();
+            if trimmed == "なし" || trimmed.eq_ignore_ascii_case("none") {
+                return "None".to_string();
+            }
+            if let Some(rest) = trimmed.strip_prefix("タイプ") {
+                // Convert fullwidth Japanese digits to ASCII
+                let ascii: String = rest
+                    .chars()
+                    .map(|c| match c {
+                        '０'..='９' => char::from_u32('0' as u32 + (c as u32 - '０' as u32)).unwrap_or(c),
+                        _ => c,
+                    })
+                    .collect();
+                if !ascii.is_empty() {
+                    return format!("Type {ascii}");
+                }
+            }
+            if trimmed.is_empty() {
+                format!("Type {}", id + 1)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let parse_cat = |cat_key: &str| -> Vec<(i32, String)> {
+            let mut list: Vec<(i32, String)> = v
+                .get("categories")
+                .and_then(|c| c.get(cat_key))
+                .and_then(|m| m.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, item)| {
+                            let id = k.parse::<i32>().ok()?;
+                            let raw_name = item.get("Name").and_then(|x| x.as_str()).unwrap_or("");
+                            Some((id, format_kk_name(raw_name, id)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            list.sort_by_key(|(id, _)| *id);
+            list
+        };
+        self.eyeline_up_options = parse_cat("412");
+        self.eyeline_down_options = parse_cat("413");
+        self.eyeline_catalog_loaded = !self.eyeline_up_options.is_empty() || !self.eyeline_down_options.is_empty();
+    }
+
     fn draw_face_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Face Parameters").strong().size(14.5));
-        let mut color_changed = false;
-        ui.horizontal(|ui| {
-            ui.label("Eye L:");
-            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[0].base_color).changed();
-            ui.label("Grad:");
-            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[0].sub_color).changed();
-            ui.label("Brow:");
-            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyebrow_color).changed();
+        self.ensure_eyeline_catalog_loaded();
+        ui.label(RichText::new("Face & Eyes Parameters").strong().size(14.5));
+        let mut face_changed = false;
+        let mut eyeline_up_changed: Option<i32> = None;
+        let mut eyeline_down_changed: Option<i32> = None;
+
+        // Helper for Koikatsu-style 0..100 integer slider (SliderUnlocker-safe, never clamps out-of-range!) + Reset button
+        let draw_kk_shape_slider = |ui: &mut egui::Ui, label: &str, val: &mut f32, default_v: f32| -> bool {
+            let mut ch = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(11.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0))).clicked() {
+                        *val = default_v;
+                        ch = true;
+                    }
+                    let mut pct = (*val * 100.0).round() as i32;
+                    let lo = pct.min(0).min(-100);
+                    let hi = pct.max(100).max(200);
+                    let slider_range = if pct < 0 || pct > 100 { lo..=hi } else { 0..=100 };
+                    if ui
+                        .add(egui::Slider::new(&mut pct, slider_range).clamping(egui::SliderClamping::Never))
+                        .changed()
+                    {
+                        *val = pct as f32 / 100.0;
+                        ch = true;
+                    }
+                });
+            });
+            ch
+        };
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // === Koikatsu Eyes Section (exact match to Koikatsu Eyes tab) ===
+            egui::CollapsingHeader::new(RichText::new("Eyes (Koikatsu)").strong().size(13.0))
+                .default_open(true)
+                .show(ui, |ui| {
+                    for idx in 24..=37 {
+                        if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                            face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    // Upper Eyeliner Type (cat 412)
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Upper Eyeliner Type").size(11.5));
+                        let cur_up = self.card.custom.face.eyeline_up_id;
+                        let up_label = self
+                            .eyeline_up_options
+                            .iter()
+                            .find(|(id, _)| *id == cur_up)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| {
+                                if self.card.uar_info.iter().any(|u| {
+                                    u.property.ends_with("eyelineUpId")
+                                        && u.mod_id.to_ascii_lowercase().contains("support")
+                                }) {
+                                    format!("None (Mod {cur_up})")
+                                } else {
+                                    format!("Mod #{cur_up}")
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("face_eyeline_up_combo")
+                            .selected_text(up_label)
+                            .width(145.0)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &self.eyeline_up_options {
+                                    if ui
+                                        .selectable_value(&mut self.card.custom.face.eyeline_up_id, *id, name)
+                                        .changed()
+                                    {
+                                        eyeline_up_changed = Some(*id);
+                                        face_changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    // Lower Eyeliner Type (cat 413)
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Lower Eyeliner Type").size(11.5));
+                        let cur_dn = self.card.custom.face.eyeline_down_id;
+                        let dn_label = self
+                            .eyeline_down_options
+                            .iter()
+                            .find(|(id, _)| *id == cur_dn)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| format!("Mod #{cur_dn}"));
+                        egui::ComboBox::from_id_salt("face_eyeline_down_combo")
+                            .selected_text(dn_label)
+                            .width(145.0)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &self.eyeline_down_options {
+                                    if ui
+                                        .selectable_value(&mut self.card.custom.face.eyeline_down_id, *id, name)
+                                        .changed()
+                                    {
+                                        eyeline_down_changed = Some(*id);
+                                        face_changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    // Eyeliner Color
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eyeliner Color").size(11.5));
+                        face_changed |= ui
+                            .color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyeline_color)
+                            .changed();
+                    });
+                    // Eye Open Max (0..100 + Reset)
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eye Open Max").size(11.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0))).clicked() {
+                                self.eye_open = 1.0;
+                                self.card.status.eyes_open_max = 1.0;
+                                face_changed = true;
+                            }
+                            let mut pct = (self.eye_open * 100.0).round() as i32;
+                            if ui.add(egui::Slider::new(&mut pct, 0..=100)).changed() {
+                                let v = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                                self.eye_open = v;
+                                self.card.status.eyes_open_max = v;
+                                face_changed = true;
+                            }
+                        });
+                    });
+                    // Disable Character Blinking
+                    let mut disable_blink = !self.auto_blink;
+                    if ui.checkbox(&mut disable_blink, "Disable Character Blinking").changed() {
+                        self.auto_blink = !disable_blink;
+                        self.card.status.eyes_blink = self.auto_blink;
+                        face_changed = true;
+                    }
+                });
+
+            ui.add_space(4.0);
+            // === Iris, Highlights & Through-Hair ===
+            egui::CollapsingHeader::new(RichText::new("Iris & Eye Colors").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Eye L:");
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[0].base_color).changed();
+                        ui.label("Grad:");
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[0].sub_color).changed();
+                        ui.label("Brow:");
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyebrow_color).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Eye R:");
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].base_color).changed();
+                        ui.label("Grad:");
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].sub_color).changed();
+                    });
+                    face_changed |= draw_kk_shape_slider(ui, "Iris Width", &mut self.card.custom.face.pupil_width, 0.5);
+                    face_changed |= draw_kk_shape_slider(ui, "Iris Height", &mut self.card.custom.face.pupil_height, 0.5);
+                    face_changed |= draw_kk_shape_slider(ui, "Iris H-Pos", &mut self.card.custom.face.pupil_x, 0.5);
+                    face_changed |= draw_kk_shape_slider(ui, "Iris V-Pos", &mut self.card.custom.face.pupil_y, 0.5);
+                    face_changed |= draw_kk_shape_slider(ui, "Highlight Up Y", &mut self.card.custom.face.hl_up_y, 0.5);
+                    face_changed |= draw_kk_shape_slider(ui, "Highlight Down Y", &mut self.card.custom.face.hl_down_y, 0.5);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eyebrows Through Hair:").size(11.5));
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 0, "Config").changed();
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 1, "No").changed();
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 2, "Yes").changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Irises Through Hair:").size(11.5));
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 0, "Config").changed();
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 1, "No").changed();
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 2, "Yes").changed();
+                    });
+                });
+
+            // === Remaining Face Shape Groups ===
+            let groups: [(&str, std::ops::RangeInclusive<usize>); 7] = [
+                ("Head", 0..=5),
+                ("Jaw & Chin", 6..=13),
+                ("Cheeks", 14..=18),
+                ("Eyebrows", 19..=23),
+                ("Nose", 38..=40),
+                ("Mouth", 41..=46),
+                ("Ears", 47..=51),
+            ];
+            for (gname, range) in groups {
+                egui::CollapsingHeader::new(RichText::new(gname).strong().size(12.5))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if gname == "Mouth" {
+                            let mp_idx = (self.mouth_ptn.max(0) as usize).min(crate::rig::MOUTH_PATTERNS.len() - 1);
+                            let mp_label = format!("{mp_idx:02}: {}", crate::rig::MOUTH_PATTERNS[mp_idx].name);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Mouth Pattern").size(11.5));
+                                egui::ComboBox::from_id_salt("face_mouth_ptn_combo")
+                                    .selected_text(mp_label)
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        for (i, mp) in crate::rig::MOUTH_PATTERNS.iter().enumerate() {
+                                            let lbl = format!("{i:02}: {}", mp.name);
+                                            if ui.selectable_value(&mut self.mouth_ptn, i as i32, lbl).changed() {
+                                                self.card.status.mouth_ptn = self.mouth_ptn;
+                                                face_changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            face_changed |= draw_kk_shape_slider(ui, "Mouth Open", &mut self.mouth_open, 0.0);
+                            self.mouth_open = self.mouth_open.clamp(0.0, 1.0);
+                            self.card.status.mouth_open_max = self.mouth_open;
+                            ui.checkbox(&mut self.card.custom.face.double_tooth, "Fangs (Double Tooth)")
+                                .changed()
+                                .then(|| face_changed = true);
+                            ui.add_space(4.0);
+                        }
+                        for idx in range {
+                            if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                                face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                            }
+                        }
+                    });
+            }
         });
-        ui.horizontal(|ui| {
-            ui.label("Eye R:");
-            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].base_color).changed();
-            ui.label("Grad:");
-            color_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].sub_color).changed();
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Eyebrows Through Hair:").size(12.0));
-            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 0, "Config").changed();
-            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 1, "No").changed();
-            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 2, "Yes").changed();
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Irises Through Hair:").size(12.0));
-            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 0, "Config").changed();
-            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 1, "No").changed();
-            color_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 2, "Yes").changed();
-        });
-        if color_changed {
+
+        if face_changed {
             if !self.is_loading_assets {
                 self.loaded_card.custom.face = self.card.custom.face.clone();
+                self.loaded_card.status.eyes_open_max = self.card.status.eyes_open_max;
+                self.loaded_card.status.eyes_blink = self.card.status.eyes_blink;
             }
             self.mesh_dirty = true;
         }
-        ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut changed = false;
-            for (idx, name) in FACE_SHAPE_NAMES.iter().enumerate() {
-                if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(*name).size(12.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            changed |= ui.add(egui::Slider::new(val, 0.0..=1.0).fixed_decimals(2)).changed();
-                        });
-                    });
-                }
+        if let Some(up_id) = eyeline_up_changed {
+            // Clear any UAR mod override for eyelineUpId so the chosen vanilla type takes effect
+            self.card.uar_info.retain(|u| !u.property.ends_with("eyelineUpId"));
+            if self.abdata_dir.exists() && self.rig.is_some() {
+                self.request_seq += 1;
+                self.backend.send_texture(self.request_seq, "eyeline_up", 412, up_id, "EyelineUpTex", None);
+                self.request_seq += 1;
+                self.backend.send_texture(self.request_seq, "eyeline_shadow", 412, up_id, "EyelineShadowTex", None);
+            } else {
+                self.trigger_backend_extract();
             }
-            if changed {
-                if !self.is_loading_assets {
-                    self.loaded_card.custom.face = self.card.custom.face.clone();
-                }
-                self.mesh_dirty = true;
+        }
+        if let Some(dn_id) = eyeline_down_changed {
+            self.card.uar_info.retain(|u| !u.property.ends_with("eyelineDownId"));
+            if self.abdata_dir.exists() && self.rig.is_some() {
+                self.request_seq += 1;
+                self.backend.send_texture(self.request_seq, "eyeline_down", 413, dn_id, "EyelineDownTex", None);
+            } else {
+                self.trigger_backend_extract();
             }
-        });
+        }
     }
 
     fn draw_body_tab(&mut self, ui: &mut egui::Ui) {
@@ -3517,6 +3913,61 @@ impl KoiRustsuApp {
             ui.label("Shadow:");
             changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.body.skin_sub_color).changed();
         });
+        if !self.available_uncensors.is_empty() {
+            let mut uncensor_changed = false;
+            ui.horizontal(|ui| {
+                ui.label("Uncensor Body:");
+                let cur_label = match self.uncensor_override.as_deref() {
+                    None => {
+                        if let Some(cg) = &self.card.uncensor_body_guid {
+                            self.available_uncensors
+                                .iter()
+                                .find(|u| u.guid.eq_ignore_ascii_case(cg))
+                                .map(|u| format!("Auto ({})", u.name))
+                                .unwrap_or_else(|| "Auto (Default)".to_string())
+                        } else {
+                            "Auto (Default)".to_string()
+                        }
+                    }
+                    Some("vanilla") => "Vanilla (Censored)".to_string(),
+                    Some(g) => self
+                        .available_uncensors
+                        .iter()
+                        .find(|u| u.guid == g)
+                        .map(|u| u.name.clone())
+                        .unwrap_or_else(|| g.to_string()),
+                };
+                egui::ComboBox::from_id_salt("body_uncensor_combo")
+                    .selected_text(cur_label)
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut self.uncensor_override, None, "Auto (Card / Default)").changed() {
+                            uncensor_changed = true;
+                        }
+                        if ui
+                            .selectable_value(
+                                &mut self.uncensor_override,
+                                Some("vanilla".to_string()),
+                                "Vanilla (Censored)",
+                            )
+                            .changed()
+                        {
+                            uncensor_changed = true;
+                        }
+                        for u in &self.available_uncensors {
+                            if ui
+                                .selectable_value(&mut self.uncensor_override, Some(u.guid.clone()), &u.name)
+                                .changed()
+                            {
+                                uncensor_changed = true;
+                            }
+                        }
+                    });
+            });
+            if uncensor_changed {
+                self.trigger_backend_extract();
+            }
+        }
         ui.add_space(4.0);
         ui.group(|ui| {
             ui.label(RichText::new("Nipples & Bust Physics").strong().size(12.5));
@@ -4155,7 +4606,21 @@ impl KoiRustsuApp {
                         }
                     });
 
+                    let mp_idx = (self.mouth_ptn.max(0) as usize).min(crate::rig::MOUTH_PATTERNS.len() - 1);
+                    let mp_label = format!("{mp_idx:02}: {}", crate::rig::MOUTH_PATTERNS[mp_idx].name);
+                    egui::ComboBox::from_label("Mouth")
+                        .selected_text(mp_label)
+                        .show_ui(ui, |ui| {
+                            for (i, mp) in crate::rig::MOUTH_PATTERNS.iter().enumerate() {
+                                let lbl = format!("{i:02}: {}", mp.name);
+                                if ui.selectable_value(&mut self.mouth_ptn, i as i32, lbl).changed() {
+                                    self.card.status.mouth_ptn = self.mouth_ptn;
+                                    self.mesh_dirty = true;
+                                }
+                            }
+                        });
                     if ui.add(egui::Slider::new(&mut self.mouth_open, 0.0..=1.0).text("Mouth Open")).changed() {
+                        self.card.status.mouth_open_max = self.mouth_open;
                         self.mesh_dirty = true;
                     }
 

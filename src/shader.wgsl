@@ -144,7 +144,7 @@ fn fs_outline(in: VertexOut) -> @location(0) vec4<f32> {
     if (mat.params.x >= 2.5 || scene.ramp_params.y < 0.01) {
         discard;
     }
-    if (mat.extra.y > 0.5) {
+    if (mat.params.x < 0.5 && mat.extra.y > 0.5) {
         let am = textureSample(t_alpha_mask, s_tex, in.uv);
         let keep = select(
             select(am.r, am.g, mat.extra.y > 1.5),
@@ -157,7 +157,8 @@ fn fs_outline(in: VertexOut) -> @location(0) vec4<f32> {
     }
     if (mat.params.y > 0.5) {
         let tex = textureSample(t_main, s_tex, in.uv);
-        if (tex.a < 0.25) {
+        let outline_cut = select(0.25, 0.5, mat.params.x < 0.5);
+        if (tex.a < outline_cut) {
             discard;
         }
         // Do not extrude dark outline inward over the face mouth interior cavity
@@ -248,17 +249,25 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         var iris_uv = in.uv;
         var in_iris = 1.0;
         if (mat.pat_color2.y > 0.5) {
+            // Exact Koikatsu ChaControl + EyeLookMaterialControll UV transform:
+            // scale = lerp(1.8, -0.2, pupilSize); texScale = 1 + scale;
+            // offset.x = lerp(0.2, -0.6, pupilX) * (L: +1, R: -1);
+            // offset.y = lerp(-0.5, 0.5, pupilY);
             let eye_side = select(-1.0, 1.0, mat.pat_color2.x > 0.0);
             let center = vec2<f32>(0.5, 0.5);
-            let p_scale = vec2<f32>(
-                mix(0.56, 0.94, clamp(mat.pat_color1.x, 0.0, 1.0)),
-                mix(0.56, 0.94, clamp(mat.pat_color1.y, 0.0, 1.0))
-            );
-            let p_off = vec2<f32>(
-                (clamp(mat.pat_color1.z, 0.0, 1.0) - 0.5) * 0.055 * eye_side,
-                (0.5 - clamp(mat.pat_color1.w, 0.0, 1.0)) * 0.055
-            );
-            iris_uv = (in.uv - center - p_off) / p_scale + center;
+            let pw = clamp(mat.pat_color1.x, -1.0, 2.0);
+            let ph = clamp(mat.pat_color1.y, -1.0, 2.0);
+            let px = clamp(mat.pat_color1.z, -1.0, 2.0);
+            let py = clamp(mat.pat_color1.w, -1.0, 2.0);
+            let sc_x = mix(1.8, -0.2, pw);
+            let sc_y = mix(1.8, -0.2, ph);
+            let tex_scale = max(vec2<f32>(1.0 + sc_x, 1.0 + sc_y), vec2<f32>(0.25));
+            let off_x = mix(0.2, -0.6, px) * eye_side;
+            let off_y = mix(-0.5, 0.5, py);
+            let mult_x = mix(1.0, 5.0, clamp(sc_x, 0.0, 1.0));
+            let mult_y = mix(1.0, 5.0, clamp(sc_y, 0.0, 1.0));
+            let uv_off = vec2<f32>(off_x * 0.1 * mult_x, off_y * 0.1 * mult_y);
+            iris_uv = (in.uv - center) * tex_scale + center + uv_off;
             in_iris = step(0.01, iris_uv.x) * step(iris_uv.x, 0.99) * step(0.01, iris_uv.y) * step(iris_uv.y, 0.99);
             iris_uv = clamp(iris_uv, vec2<f32>(0.0), vec2<f32>(1.0));
         }
@@ -411,7 +420,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             albedo = mix(albedo, under_ksox.rgb, under_ksox.a);
         }
         if (mat.extra2.z > 1.5) {
-            // Female Body (o_body_a): nipple / areola texture overlay mapped in UV2 around (0.5, 0.5)
+            // Female Body (o_body_a): cf_body_00_mc ColorMask (G = genitalia/mucosa sub-color, B = nails)
+            if (mat.params.z > 0.5) {
+                let bmc = textureSample(t_mask, s_tex, in.uv);
+                let mucosa_col = mix(mat.color2.rgb, mat.color4.rgb, 0.35);
+                albedo = mix(albedo, tex_color.rgb * mucosa_col, clamp(bmc.g, 0.0, 1.0));
+                albedo = mix(albedo, tex_color.rgb * mat.color3.rgb, clamp(bmc.b, 0.0, 1.0));
+            }
+            // Nipple / areola texture overlay mapped in UV2 around (0.5, 0.5)
             if (mat.extra.z > 0.5) {
                 let raw_in = step(0.28, in.uv2.x) * step(in.uv2.x, 0.72) * step(0.28, in.uv2.y) * step(in.uv2.y, 0.72);
                 let areola_scale = mix(0.62, 1.38, clamp(mat.extra2.x, 0.0, 1.0));
@@ -606,9 +622,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let eff_ramp = select(raw_ramp, max(raw_ramp, floor_lit), kind == 0 || kind == 7);
     let eff_albedo = select(albedo, albedo * (1.0 - clamp(mat.surf_params.x, 0.0, 0.85) * 0.45), kind == 0);
     let shadow_col = mix(eff_albedo, base_shadow, shadow_density);
-    // Keep open mouth cavity on face warm dark rose/maroon instead of crushing to pitch black in shadow
-    let mouth_cav_floor = select(0.0, 0.72, kind == 1 && mat.extra2.z < 1.5 && tex_color.r < 0.35);
-    var lit = mix(shadow_col, eff_albedo, max(eff_ramp, mouth_cav_floor));
+    // Keep open mouth cavity on face warm rich dark crimson matching Koikatsu (sRGB ~112,12,20 center -> 125,41,57 sides)
+    // un-tinted by skin color and immune to Lut_Amount.png's dark black-crush.
+    let is_face_mouth_cav = (kind == 1) && (mat.extra2.z < 1.5) && (tex_color.r < 0.35);
+    var lit = mix(shadow_col, eff_albedo, eff_ramp);
+    if (is_face_mouth_cav) {
+        let cav_t = clamp((tex_color.r - 0.065) / 0.162, 0.0, 1.0);
+        let cav_col = mix(vec3<f32>(0.155, 0.005, 0.009), vec3<f32>(0.215, 0.022, 0.040), cav_t);
+        lit = mix(cav_col * 0.86, cav_col, eff_ramp);
+    }
 
     // Koikatsu rim light, specular, AnotherRamp latex sheen, PBR metallic/smoothness & emission
     let ndotv = max(dot(n, v), 0.0);
@@ -677,5 +699,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    return vec4<f32>(apply_lut(lit), tex_color.a * mat.base_color.a);
+    let final_col = select(apply_lut(lit), lit, is_face_mouth_cav);
+    return vec4<f32>(final_col, tex_color.a * mat.base_color.a);
 }

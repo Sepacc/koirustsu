@@ -59,6 +59,8 @@ pub struct ExtractCardRequest {
     pub underhair_id: i32,
     pub patterns: Vec<i32>,
     pub emblems: Vec<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncensor_body: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +151,12 @@ pub struct BasePaths {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct UncensorEntry {
+    pub guid: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ExtractResponse {
     pub ok: bool,
     #[serde(default)]
@@ -159,6 +167,8 @@ pub struct ExtractResponse {
     pub parts: HashMap<String, PartPaths>,
     #[serde(default)]
     pub textures: HashMap<String, String>,
+    #[serde(default)]
+    pub uncensors: Vec<UncensorEntry>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -336,21 +346,32 @@ pub fn build_request(card: &KoikatsuCard, coord_idx: usize, seq: u64) -> Extract
         for (i, sp) in c.sub_parts_id.iter().take(3).enumerate() {
             sub_parts[i] = *sp;
         }
+        // Pre-index outfit accessory UAR entries by slot once: O(N + M) instead of O(N * M)!
+        let mut acc_uar_preferred: HashMap<usize, ModSlotRef> = HashMap::new();
+        let mut acc_uar_fallback: HashMap<usize, ModSlotRef> = HashMap::new();
+        let acc_base_prefix = format!("{outfit_prefix}accessory");
+        for u in &card.uar_info {
+            if let Some(rest) = u.property.strip_prefix(&acc_base_prefix) {
+                if let Some(dot) = rest.find('.') {
+                    if let Ok(slot_num) = rest[..dot].parse::<usize>() {
+                        let mref = ModSlotRef {
+                            mod_id: u.mod_id.clone(),
+                            slot: u.slot,
+                            category: u.category_no,
+                        };
+                        if u.property.ends_with(".id") || u.property.ends_with("PartsInfo.id") {
+                            acc_uar_preferred.entry(slot_num).or_insert(mref);
+                        } else {
+                            acc_uar_fallback.entry(slot_num).or_insert(mref);
+                        }
+                    }
+                }
+            }
+        }
         for (slot, ap) in c.accessories.iter().enumerate() {
-            let acc_prop = format!("{outfit_prefix}accessory{slot}.");
-            let mod_ref = card
-                .uar_info
-                .iter()
-                .find(|u| {
-                    u.property.starts_with(&acc_prop)
-                        && (u.property.ends_with(".id") || u.property.ends_with("PartsInfo.id"))
-                })
-                .or_else(|| card.uar_info.iter().find(|u| u.property.starts_with(&acc_prop)))
-                .map(|u| ModSlotRef {
-                    mod_id: u.mod_id.clone(),
-                    slot: u.slot,
-                    category: u.category_no,
-                });
+            let mod_ref = acc_uar_preferred
+                .remove(&slot)
+                .or_else(|| acc_uar_fallback.remove(&slot));
             if ap.acc_type > 120 && (ap.id >= 0 || mod_ref.is_some()) {
                 accessories.push(AccReq {
                     slot,
@@ -436,6 +457,7 @@ pub fn build_request(card: &KoikatsuCard, coord_idx: usize, seq: u64) -> Extract
         underhair_id: card.custom.body.underhair_id,
         patterns,
         emblems,
+        uncensor_body: card.uncensor_body_guid.clone(),
     }
 }
 

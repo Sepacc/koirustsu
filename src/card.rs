@@ -208,14 +208,46 @@ pub struct KoikatsuCard {
     pub ksox_cached_paths: HashMap<String, String>,
     pub ksox_coord_cached_paths: HashMap<(usize, String), String>,
     pub abm_bone_data: HashMap<String, Vec<AbmBoneModifier>>,
+    pub uncensor_body_guid: Option<String>,
 }
 
-fn write_cached_bytes_if_changed(p: &Path, bytes: &[u8], tag: &str) {
-    let up_to_date = std::fs::read(p).ok().as_deref() == Some(bytes);
-    if !up_to_date {
+#[inline]
+fn fast_content_hash64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0x517cc1b727220a95 ^ (bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517cc1b727220a95);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+    h ^ (h >> 33)
+}
+
+fn write_cached_bytes_hashed(p: &Path, bytes: &[u8], tag: &str) {
+    static WRITTEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> =
+        std::sync::OnceLock::new();
+    let set_lock = WRITTEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(guard) = set_lock.lock() {
+        if guard.contains(p) {
+            return;
+        }
+    }
+    let already_ok = std::fs::metadata(p)
+        .map(|m| m.is_file() && m.len() as usize == bytes.len())
+        .unwrap_or(false);
+    if !already_ok {
         if let Err(e) = std::fs::write(p, bytes) {
             crate::logger::warn("card_tex", format!("failed writing {tag}: {e}"));
+            return;
         }
+    }
+    if let Ok(mut guard) = set_lock.lock() {
+        if guard.len() > 4096 {
+            guard.clear();
+        }
+        guard.insert(p.to_path_buf());
     }
 }
 
@@ -223,6 +255,9 @@ impl KoikatsuCard {
     /// Save embedded MaterialEditor TextureDictionary PNGs & KCOX/KSOX overlays into `cache_dir/card_tex/`.
     pub fn ensure_me_textures_cached(&mut self, cache_dir: &Path) -> HashMap<i32, String> {
         let mut out = HashMap::new();
+        self.kcox_cached_paths.clear();
+        self.ksox_cached_paths.clear();
+        self.ksox_coord_cached_paths.clear();
         if self.me_textures.is_empty()
             && self.kcox_overlays.is_empty()
             && self.ksox_overlays.is_empty()
@@ -232,48 +267,45 @@ impl KoikatsuCard {
         }
         let dir = cache_dir.join("card_tex");
         let _ = std::fs::create_dir_all(&dir);
-        let mut h: u64 = 14695981039346656037;
-        for b in self.file_path.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(1099511628211);
-        }
+        let h = fast_content_hash64(self.file_path.as_bytes());
         for (&tid, bytes) in &self.me_textures {
-            let p = dir.join(format!("{h:016x}_me_{tid}.png"));
-            write_cached_bytes_if_changed(&p, bytes, &format!("me_tex {tid}"));
+            let ch = fast_content_hash64(bytes);
+            let p = dir.join(format!("{h:016x}_{ch:016x}_me_{tid}.png"));
+            write_cached_bytes_hashed(&p, bytes, &format!("me_tex {tid}"));
             out.insert(tid, p.to_string_lossy().into_owned());
         }
-        self.kcox_cached_paths.clear();
         for ((cidx, slot), (bytes, is_override)) in &self.kcox_overlays {
             let safe_slot: String = slot
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
                 .collect();
-            let p = dir.join(format!("{h:016x}_kcox_{cidx}_{safe_slot}.png"));
-            write_cached_bytes_if_changed(&p, bytes, &format!("kcox {cidx}/{slot}"));
+            let ch = fast_content_hash64(bytes);
+            let p = dir.join(format!("{h:016x}_{ch:016x}_kcox_{cidx}_{safe_slot}.png"));
+            write_cached_bytes_hashed(&p, bytes, &format!("kcox {cidx}/{slot}"));
             self.kcox_cached_paths.insert(
                 (*cidx, slot.clone()),
                 (p.to_string_lossy().into_owned(), *is_override),
             );
         }
-        self.ksox_cached_paths.clear();
         for (k, bytes) in &self.ksox_overlays {
             let safe_k: String = k
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
                 .collect();
-            let p = dir.join(format!("{h:016x}_ksox_{safe_k}.png"));
-            write_cached_bytes_if_changed(&p, bytes, &format!("ksox {k}"));
+            let ch = fast_content_hash64(bytes);
+            let p = dir.join(format!("{h:016x}_{ch:016x}_ksox_{safe_k}.png"));
+            write_cached_bytes_hashed(&p, bytes, &format!("ksox {k}"));
             self.ksox_cached_paths
                 .insert(k.clone(), p.to_string_lossy().into_owned());
         }
-        self.ksox_coord_cached_paths.clear();
         for ((cidx, k), bytes) in &self.ksox_coord_overlays {
             let safe_k: String = k
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
                 .collect();
-            let p = dir.join(format!("{h:016x}_ksox_c{cidx}_{safe_k}.png"));
-            write_cached_bytes_if_changed(&p, bytes, &format!("ksox c{cidx}/{k}"));
+            let ch = fast_content_hash64(bytes);
+            let p = dir.join(format!("{h:016x}_{ch:016x}_ksox_c{cidx}_{safe_k}.png"));
+            write_cached_bytes_hashed(&p, bytes, &format!("ksox c{cidx}/{k}"));
             self.ksox_coord_cached_paths
                 .insert((*cidx, k.clone()), p.to_string_lossy().into_owned());
         }
@@ -685,15 +717,25 @@ pub const BODY_SHAPE_NAMES: [&str; 44] = [
 ];
 
 pub const FACE_SHAPE_NAMES: [&str; 52] = [
-    "Face Width", "Upper Face D", "Upper Face H", "Lower Face D", "Lower Face W",
-    "Jaw Width", "Jaw Depth", "Jaw Height", "Chin Width", "Chin Height", "Chin Depth",
-    "Cheek H", "Cheek D", "Cheek W", "Upper Cheek H", "Upper Cheek D", "Upper Cheek W",
-    "Eyebrow Y", "Eyebrow X", "Eyebrow Angle Z", "Eyebrow Inner Y", "Eyebrow Outer Y",
-    "Eye Y", "Eye X", "Eye Z", "Eye Width", "Eye Height", "Eye Angle Z", "Eye Angle Y",
-    "Eye Inner X", "Eye Outer X", "Eye Inner Y", "Eye Outer Y", "Upper Lid", "Lower Lid",
-    "Nose Height", "Nose Depth", "Nose Angle X", "Nose Width", "Bridge H", "Bridge W", "Bridge Curve",
-    "Nose Tip H", "Nose Tip W", "Nose Tip Size",
-    "Mouth Y", "Mouth Width", "Mouth Thick", "Mouth Depth", "Upper Lip", "Lower Lip", "Mouth Corners",
+    // Head (0..6)
+    "Head Width", "Upper Face Depth", "Upper Face Height", "Upper Face Size", "Lower Face Depth", "Lower Face Width",
+    // Jaw & Chin (6..14)
+    "Jaw Height", "Jaw Width", "Chin Vertical Position", "Chin Width", "Chin Depth", "Chin Tip Height", "Chin Tip Depth", "Chin Tip Width",
+    // Cheeks (14..19)
+    "Lower Cheek Width", "Lower Cheek Depth", "Upper Cheek Width", "Upper Cheek Depth", "Upper Cheek Height",
+    // Eyebrows (19..24)
+    "Eyebrow Height", "Eyebrow Spacing", "Eyebrow Angle", "Eyebrow Inner Shape", "Eyebrow Outer Shape",
+    // Eyes (24..38) — exact Koikatsu Eyes tab order
+    "Eyelid Shape 1 (Upper)", "Eyelid Shape 2 (Upper)", "Eyelid Shape 3 (Upper)",
+    "Eyelid Shape 1 (Lower)", "Eyelid Shape 2 (Lower)", "Eyelid Shape 3 (Lower)",
+    "Eye Vertical Position", "Eye Spacing", "Eye Depth", "Eye Rotation", "Eye Height", "Eye Width",
+    "Inner Eye Corner Height", "Outer Eye Corner Height",
+    // Nose (38..41)
+    "Nose Tip Height", "Nose Position", "Nose Bridge Height",
+    // Mouth (41..47)
+    "Mouth Vertical Position", "Mouth Width", "Mouth Depth", "Upper Lip Thickness", "Lower Lip Thickness", "Mouth Corner Shape",
+    // Ears (47..52)
+    "Ear Size", "Ear Angle Y", "Ear Angle Z", "Upper Ear Shape", "Lower Ear Shape",
 ];
 
 fn find_png_iend_end(data: &[u8]) -> Option<usize> {
@@ -1319,6 +1361,7 @@ pub fn load_card(path: &Path) -> Result<KoikatsuCard, String> {
     let mut ksox_overlays = HashMap::new();
     let mut ksox_coord_overlays = HashMap::new();
     let mut abm_bone_data = HashMap::new();
+    let mut uncensor_body_guid = None;
     if let Some(chunk) = kkex_chunk {
         parse_kkex(
             chunk,
@@ -1336,6 +1379,7 @@ pub fn load_card(path: &Path) -> Result<KoikatsuCard, String> {
             &mut ksox_overlays,
             &mut ksox_coord_overlays,
             &mut abm_bone_data,
+            &mut uncensor_body_guid,
         );
     }
 
@@ -1366,6 +1410,7 @@ pub fn load_card(path: &Path) -> Result<KoikatsuCard, String> {
         ksox_cached_paths: HashMap::new(),
         ksox_coord_cached_paths: HashMap::new(),
         abm_bone_data,
+        uncensor_body_guid,
     })
 }
 
@@ -1385,28 +1430,87 @@ fn parse_accessory_xml_tags(body: &str, out: &mut Vec<AccessoryPart>) {
     while let Some(a_start) = acc_scan.find("<accessory") {
         let sub = &acc_scan[a_start..];
         let Some(a_end) = sub.find('>') else { break };
-        let tag = &sub[..=a_end];
-        let acc_type = xml_attr(tag, "type").and_then(|s| s.parse::<i32>().ok()).unwrap_or(120);
-        let id = xml_attr(tag, "id").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-        let parent_key = xml_attr(tag, "parentKey").unwrap_or("").to_string();
-        let hide_category = xml_attr(tag, "hideCategory").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-        let no_shake = xml_attr(tag, "noShake").map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
-        let add_move = [
-            [xml_f32(tag, "addMove00x", 0.0), xml_f32(tag, "addMove00y", 0.0), xml_f32(tag, "addMove00z", 0.0)],
-            [xml_f32(tag, "addMove01x", 0.0), xml_f32(tag, "addMove01y", 0.0), xml_f32(tag, "addMove01z", 0.0)],
-            [xml_f32(tag, "addMove02x", 1.0), xml_f32(tag, "addMove02y", 1.0), xml_f32(tag, "addMove02z", 1.0)],
-        ];
-        let add_move2 = [
-            [xml_f32(tag, "addMove10x", 0.0), xml_f32(tag, "addMove10y", 0.0), xml_f32(tag, "addMove10z", 0.0)],
-            [xml_f32(tag, "addMove11x", 0.0), xml_f32(tag, "addMove11y", 0.0), xml_f32(tag, "addMove11z", 0.0)],
-            [xml_f32(tag, "addMove12x", 1.0), xml_f32(tag, "addMove12y", 1.0), xml_f32(tag, "addMove12z", 1.0)],
-        ];
-        let color = [
-            [xml_f32(tag, "color0r", 1.0), xml_f32(tag, "color0g", 1.0), xml_f32(tag, "color0b", 1.0), xml_f32(tag, "color0a", 1.0)],
-            [xml_f32(tag, "color1r", 1.0), xml_f32(tag, "color1g", 1.0), xml_f32(tag, "color1b", 1.0), xml_f32(tag, "color1a", 1.0)],
-            [xml_f32(tag, "color2r", 1.0), xml_f32(tag, "color2g", 1.0), xml_f32(tag, "color2b", 1.0), xml_f32(tag, "color2a", 1.0)],
-            [xml_f32(tag, "color3r", 1.0), xml_f32(tag, "color3g", 1.0), xml_f32(tag, "color3b", 1.0), xml_f32(tag, "color3a", 1.0)],
-        ];
+        let tag = &sub[..a_end];
+        let mut acc_type = 120i32;
+        let mut id = 0i32;
+        let mut parent_key = String::new();
+        let mut hide_category = 0i32;
+        let mut no_shake = false;
+        let mut add_move = [[0.0f32; 3], [0.0f32; 3], [1.0f32; 3]];
+        let mut add_move2 = [[0.0f32; 3], [0.0f32; 3], [1.0f32; 3]];
+        let mut color = [[1.0f32; 4]; 4];
+
+        // Single-pass zero-allocation scan over `key="val"` attributes inside `<accessory ...>`
+        let bytes = tag.as_bytes();
+        let mut i = 10usize.min(bytes.len());
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
+            }
+            let k_start = i;
+            while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                break;
+            }
+            let key = &tag[k_start..i];
+            i += 1; // skip '='
+            if i >= bytes.len() || bytes[i] != b'"' {
+                break;
+            }
+            i += 1; // skip opening '"'
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let val = &tag[v_start..i];
+            if i < bytes.len() {
+                i += 1; // skip closing '"'
+            }
+            match key {
+                "type" => if let Ok(v) = val.parse::<i32>() { acc_type = v; },
+                "id" => if let Ok(v) = val.parse::<i32>() { id = v; },
+                "parentKey" => parent_key = val.to_string(),
+                "hideCategory" => if let Ok(v) = val.parse::<i32>() { hide_category = v; },
+                "noShake" => no_shake = val.eq_ignore_ascii_case("true"),
+                "addMove00x" => if let Ok(v) = val.parse::<f32>() { add_move[0][0] = v; },
+                "addMove00y" => if let Ok(v) = val.parse::<f32>() { add_move[0][1] = v; },
+                "addMove00z" => if let Ok(v) = val.parse::<f32>() { add_move[0][2] = v; },
+                "addMove01x" => if let Ok(v) = val.parse::<f32>() { add_move[1][0] = v; },
+                "addMove01y" => if let Ok(v) = val.parse::<f32>() { add_move[1][1] = v; },
+                "addMove01z" => if let Ok(v) = val.parse::<f32>() { add_move[1][2] = v; },
+                "addMove02x" => if let Ok(v) = val.parse::<f32>() { add_move[2][0] = v; },
+                "addMove02y" => if let Ok(v) = val.parse::<f32>() { add_move[2][1] = v; },
+                "addMove02z" => if let Ok(v) = val.parse::<f32>() { add_move[2][2] = v; },
+                "addMove10x" => if let Ok(v) = val.parse::<f32>() { add_move2[0][0] = v; },
+                "addMove10y" => if let Ok(v) = val.parse::<f32>() { add_move2[0][1] = v; },
+                "addMove10z" => if let Ok(v) = val.parse::<f32>() { add_move2[0][2] = v; },
+                "addMove11x" => if let Ok(v) = val.parse::<f32>() { add_move2[1][0] = v; },
+                "addMove11y" => if let Ok(v) = val.parse::<f32>() { add_move2[1][1] = v; },
+                "addMove11z" => if let Ok(v) = val.parse::<f32>() { add_move2[1][2] = v; },
+                "addMove12x" => if let Ok(v) = val.parse::<f32>() { add_move2[2][0] = v; },
+                "addMove12y" => if let Ok(v) = val.parse::<f32>() { add_move2[2][1] = v; },
+                "addMove12z" => if let Ok(v) = val.parse::<f32>() { add_move2[2][2] = v; },
+                "color0r" => if let Ok(v) = val.parse::<f32>() { color[0][0] = v; },
+                "color0g" => if let Ok(v) = val.parse::<f32>() { color[0][1] = v; },
+                "color0b" => if let Ok(v) = val.parse::<f32>() { color[0][2] = v; },
+                "color0a" => if let Ok(v) = val.parse::<f32>() { color[0][3] = v; },
+                "color1r" => if let Ok(v) = val.parse::<f32>() { color[1][0] = v; },
+                "color1g" => if let Ok(v) = val.parse::<f32>() { color[1][1] = v; },
+                "color1b" => if let Ok(v) = val.parse::<f32>() { color[1][2] = v; },
+                "color1a" => if let Ok(v) = val.parse::<f32>() { color[1][3] = v; },
+                "color2r" => if let Ok(v) = val.parse::<f32>() { color[2][0] = v; },
+                "color2g" => if let Ok(v) = val.parse::<f32>() { color[2][1] = v; },
+                "color2b" => if let Ok(v) = val.parse::<f32>() { color[2][2] = v; },
+                "color2a" => if let Ok(v) = val.parse::<f32>() { color[2][3] = v; },
+                "color3r" => if let Ok(v) = val.parse::<f32>() { color[3][0] = v; },
+                "color3g" => if let Ok(v) = val.parse::<f32>() { color[3][1] = v; },
+                "color3b" => if let Ok(v) = val.parse::<f32>() { color[3][2] = v; },
+                "color3a" => if let Ok(v) = val.parse::<f32>() { color[3][3] = v; },
+                _ => {}
+            }
+        }
         out.push(AccessoryPart {
             acc_type,
             id,
@@ -1795,6 +1899,7 @@ fn parse_kkex(
     ksox_overlays: &mut HashMap<String, Vec<u8>>,
     ksox_coord_overlays: &mut HashMap<(usize, String), Vec<u8>>,
     abm_bone_data: &mut HashMap<String, Vec<AbmBoneModifier>>,
+    uncensor_body_guid: &mut Option<String>,
 ) {
     let root = match unpack_msgpack(chunk) {
         Ok(r) => r,
@@ -2012,6 +2117,21 @@ fn parse_kkex(
                     _ => {}
                 }
             }
+        }
+    }
+
+    // 9. KK_UncensorSelector (female/male uncensor BodyGUID)
+    if let Some(us_map) = kkex
+        .get("com.deathweasel.bepinex.uncensorselector")
+        .and_then(|v| kkex_plugin_map(v))
+    {
+        let bg = val_str(us_map.get("BodyGUID"));
+        let trimmed = bg.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("default")
+            && !trimmed.eq_ignore_ascii_case("random")
+        {
+            *uncensor_body_guid = Some(trimmed.to_string());
         }
     }
 }
@@ -2722,6 +2842,7 @@ impl KoikatsuCard {
             // KCOX
             for &kkey in cloth_slot_kcox_keys(slot) {
                 self.kcox_overlays.remove(&(coord_idx, kkey.to_string()));
+                self.kcox_cached_paths.remove(&(coord_idx, kkey.to_string()));
                 if let Some(ov) = src.kcox_overlays.get(kkey) {
                     self.kcox_overlays.insert((coord_idx, kkey.to_string()), ov.clone());
                 }
@@ -2912,6 +3033,13 @@ impl KoikatsuCard {
                 }
                 entry[coord_idx] = m.clone();
             }
+        }
+
+        // Prune ME textures no longer referenced by any ME texture override (prevents stale PNG accumulation across costume switches)
+        if !self.me_textures.is_empty() {
+            let live_tids: std::collections::HashSet<i32> =
+                self.me_tex_props.iter().map(|p| p.tex_id).collect();
+            self.me_textures.retain(|tid, _| live_tids.contains(tid));
         }
     }
 
@@ -3286,6 +3414,7 @@ mod tests {
                 ksox_cached_paths: HashMap::new(),
                 ksox_coord_cached_paths: HashMap::new(),
                 abm_bone_data: HashMap::new(),
+                uncensor_body_guid: None,
             }
         };
 
@@ -3370,6 +3499,46 @@ mod tests {
         assert!(card.pushup.top.get(&0).map(|p| p.enabled).unwrap_or(false));
         assert!(card.me_tex_props.iter().any(|o| o.object_type == 1 && o.coord_idx == 0 && o.slot == 0));
 
+        // Switching from a KCOX/ME costume to a plain costume must clear kcox_cached_paths & dead me_textures
+        let tmp_cache = std::env::temp_dir().join("koirustsu_test_kcox_clear");
+        let _ = card.ensure_me_textures_cached(&tmp_cache);
+        assert!(
+            card.kcox_cached_paths.contains_key(&(0, "ct_clothesTop".into())),
+            "KCOX path should be cached after applying KCOX costume"
+        );
+        let plain_coord = KoikatsuCoordinate {
+            file_path: "plain_coord.png".into(),
+            marker: "【KoiKatuClothes】".into(),
+            version: "0.0.0".into(),
+            product_no: 100,
+            name: "Plain Outfit".into(),
+            thumb_png: vec![],
+            coordinate: CoordinateData::default(),
+            uar_info: vec![],
+            me_textures: HashMap::new(),
+            me_tex_props: vec![],
+            me_float_props: vec![],
+            me_color_props: vec![],
+            me_renderer_props: vec![],
+            me_shader_props: vec![],
+            hair_acc_custom: HashMap::new(),
+            pushup_bra: None,
+            pushup_top: None,
+            kcox_overlays: HashMap::new(),
+            abm_bone_data: HashMap::new(),
+        };
+        card.apply_coordinate(0, &plain_coord, None);
+        let me_after = card.ensure_me_textures_cached(&tmp_cache);
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        assert!(
+            card.kcox_cached_paths.is_empty(),
+            "Switching to a non-KCOX costume must clear stale kcox_cached_paths"
+        );
+        assert!(
+            card.me_textures.is_empty() && me_after.is_empty(),
+            "Switching to a non-ME costume must prune unused me_textures"
+        );
+
         // Real coordinate cards in E:\koikatsu\UserData\coordinate (if present)
         let br_coord = Path::new(r"E:\koikatsu\UserData\coordinate\BR-Chan KKP Outing.png");
         if br_coord.exists() {
@@ -3446,6 +3615,7 @@ mod tests {
             ksox_cached_paths: HashMap::new(),
             ksox_coord_cached_paths: HashMap::new(),
             abm_bone_data: HashMap::new(),
+            uncensor_body_guid: None,
         };
         for c in &mut card.coordinates {
             c.parts.resize(9, ClothPart::default());

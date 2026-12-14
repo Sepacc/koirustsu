@@ -4,8 +4,10 @@
 
 use crate::card::{peek_card_meta, peek_coordinate_meta};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,13 +379,12 @@ impl CardFilterSpec {
     pub fn matches_card(&self, card: &CardEntry) -> bool {
         let card_has_tag = |needle: &str| -> bool {
             card.user_tags.iter().any(|t| {
-                let tl = t.to_ascii_lowercase();
-                tl == needle || tl.contains(needle)
-            }) || card.traits.iter().any(|t| t.to_ascii_lowercase() == needle)
+                t.eq_ignore_ascii_case(needle) || contains_ascii_ci(t, needle)
+            }) || card.traits.iter().any(|t| t.eq_ignore_ascii_case(needle))
         };
         let card_in_folder = |needle: &str| -> bool {
-            card.rel_dir.to_ascii_lowercase() == needle
-                || card.dir_parts.iter().any(|p| p.to_ascii_lowercase().contains(needle))
+            card.rel_dir.eq_ignore_ascii_case(needle)
+                || card.dir_parts.iter().any(|p| contains_ascii_ci(p, needle))
         };
 
         for inc_t in &self.include_tags {
@@ -408,13 +409,13 @@ impl CardFilterSpec {
         }
 
         let matches_term = |term: &str| -> bool {
-            card.name.to_ascii_lowercase().contains(term)
-                || card.alias.to_ascii_lowercase().contains(term)
-                || card.nickname.to_ascii_lowercase().contains(term)
-                || card.rel_dir.to_ascii_lowercase().contains(term)
-                || card.user_tags.iter().any(|t| t.to_ascii_lowercase().contains(term))
-                || card.traits.iter().any(|t| t.to_ascii_lowercase().contains(term))
-                || card.path.to_string_lossy().to_ascii_lowercase().contains(term)
+            contains_ascii_ci(&card.name, term)
+                || (!card.alias.is_empty() && contains_ascii_ci(&card.alias, term))
+                || (!card.nickname.is_empty() && contains_ascii_ci(&card.nickname, term))
+                || (!card.rel_dir.is_empty() && contains_ascii_ci(&card.rel_dir, term))
+                || card.user_tags.iter().any(|t| contains_ascii_ci(t, term))
+                || card.traits.iter().any(|t| contains_ascii_ci(t, term))
+                || contains_ascii_ci(&card.path_key, term)
         };
 
         for term in &self.text_terms {
@@ -432,6 +433,30 @@ impl CardFilterSpec {
         }
         true
     }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= end {
+        let b = hb[i];
+        if (b == first || b == first_upper) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -466,21 +491,11 @@ fn split_query_tokens(input: &str) -> Vec<String> {
 }
 
 pub fn list_direct_subfolders(
-    root_dir: &Path,
+    _root_dir: &Path,
     current_subpath: &str,
     cards: &[CardEntry],
     exclude_folders: &[String],
 ) -> Vec<FolderTile> {
-    let cur_dir = if current_subpath.is_empty() {
-        root_dir.to_path_buf()
-    } else {
-        let mut p = root_dir.to_path_buf();
-        for seg in current_subpath.split('/').filter(|s| !s.is_empty()) {
-            p.push(seg);
-        }
-        p
-    };
-
     let depth = current_subpath.split('/').filter(|s| !s.is_empty()).count();
     let prefix_slash = if current_subpath.is_empty() {
         String::new()
@@ -488,56 +503,41 @@ pub fn list_direct_subfolders(
         format!("{current_subpath}/")
     };
 
-    let mut names = BTreeSet::new();
-    if let Ok(rd) = std::fs::read_dir(&cur_dir) {
-        for entry in rd.flatten() {
-            if entry.path().is_dir() {
-                let n = entry.file_name().to_string_lossy().into_owned();
-                if !n.is_empty() {
-                    names.insert(n);
-                }
-            }
-        }
-    }
+    // Single O(N) pass: empty directories (count == 0) are always hidden, so only folders
+    // containing at least one indexed card can appear as tiles (zero filesystem syscalls!).
+    let mut agg: BTreeMap<&str, (usize, &PathBuf)> = BTreeMap::new();
     for c in cards {
-        if (current_subpath.is_empty() || c.rel_dir == current_subpath || c.rel_dir.starts_with(&prefix_slash))
-            && c.dir_parts.len() > depth
-        {
-            names.insert(c.dir_parts[depth].clone());
-        }
-    }
-
-    let mut tiles = Vec::new();
-    for name in names {
-        let nl = name.to_ascii_lowercase();
-        let rel_path = if current_subpath.is_empty() {
-            name.clone()
-        } else {
-            format!("{current_subpath}/{name}")
-        };
-        let rpl = rel_path.to_ascii_lowercase();
-        if exclude_folders.iter().any(|ef| nl.contains(ef) || rpl == *ef) {
+        if c.dir_parts.len() <= depth {
             continue;
         }
-        let child_prefix = format!("{rel_path}/");
-        let mut count = 0usize;
-        let mut preview = None;
-        for c in cards {
-            if c.rel_dir == rel_path || c.rel_dir.starts_with(&child_prefix) {
-                count += 1;
-                if preview.is_none() {
-                    preview = Some(c.path.clone());
-                }
-            }
+        if !current_subpath.is_empty() && !c.rel_dir.starts_with(&prefix_slash) {
+            continue;
         }
-        if count == 0 {
+        let child_name = c.dir_parts[depth].as_str();
+        agg.entry(child_name)
+            .and_modify(|(cnt, _)| *cnt += 1)
+            .or_insert((1, &c.path));
+    }
+
+    let mut tiles = Vec::with_capacity(agg.len());
+    for (name_s, (count, preview_path)) in agg {
+        let rel_path = if current_subpath.is_empty() {
+            name_s.to_string()
+        } else {
+            format!("{current_subpath}/{name_s}")
+        };
+        if !exclude_folders.is_empty()
+            && exclude_folders
+                .iter()
+                .any(|ef| contains_ascii_ci(name_s, ef) || rel_path.eq_ignore_ascii_case(ef))
+        {
             continue;
         }
         tiles.push(FolderTile {
-            name,
+            name: name_s.to_string(),
             rel_path,
             card_count: count,
-            preview_card_path: preview,
+            preview_card_path: Some(preview_path.clone()),
         });
     }
     tiles
@@ -545,6 +545,7 @@ pub fn list_direct_subfolders(
 
 pub struct CardDatabase {
     db_path: PathBuf,
+    read_conn: Mutex<Option<Connection>>,
 }
 
 impl CardDatabase {
@@ -552,9 +553,15 @@ impl CardDatabase {
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let db = Self { db_path };
+        let db = Self {
+            db_path,
+            read_conn: Mutex::new(None),
+        };
         let conn = db.connect()?;
         Self::init_schema(&conn)?;
+        if let Ok(mut guard) = db.read_conn.lock() {
+            *guard = Some(conn);
+        }
         Ok(db)
     }
 
@@ -568,9 +575,64 @@ impl CardDatabase {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 268435456;
              PRAGMA busy_timeout = 3000;",
         )?;
         Ok(conn)
+    }
+
+    /// Fetch a single card/coordinate PNG thumbnail blob on demand by normalized `path_key`.
+    pub fn load_thumb_png(&self, kind: CatalogKind, path_key: &str) -> Option<Vec<u8>> {
+        let table = kind.table_name();
+        let sql = format!("SELECT thumb_png FROM {table} WHERE path = ?1");
+        if let Ok(mut guard) = self.read_conn.lock() {
+            if guard.is_none() {
+                *guard = self.connect().ok();
+            }
+            if let Some(conn) = guard.as_ref() {
+                if let Ok(mut stmt) = conn.prepare_cached(&sql) {
+                    return stmt
+                        .query_row(params![path_key], |r| r.get::<_, Vec<u8>>(0))
+                        .optional()
+                        .ok()
+                        .flatten();
+                }
+            }
+        }
+        let conn = self.connect().ok()?;
+        let mut stmt = conn.prepare_cached(&sql).ok()?;
+        stmt.query_row(params![path_key], |r| r.get::<_, Vec<u8>>(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Batch-fetch PNG thumbnail blobs for a list of `path_key`s in one locked connection.
+    pub fn load_thumbs_batch(&self, kind: CatalogKind, path_keys: &[String]) -> HashMap<String, Vec<u8>> {
+        let mut out = HashMap::with_capacity(path_keys.len());
+        if path_keys.is_empty() {
+            return out;
+        }
+        let table = kind.table_name();
+        let sql = format!("SELECT thumb_png FROM {table} WHERE path = ?1");
+        if let Ok(mut guard) = self.read_conn.lock() {
+            if guard.is_none() {
+                *guard = self.connect().ok();
+            }
+            if let Some(conn) = guard.as_ref() {
+                if let Ok(mut stmt) = conn.prepare_cached(&sql) {
+                    for pk in path_keys {
+                        if let Ok(Some(blob)) = stmt
+                            .query_row(params![pk], |r| r.get::<_, Vec<u8>>(0))
+                            .optional()
+                        {
+                            out.insert(pk.clone(), blob);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -677,37 +739,51 @@ impl CardDatabase {
         let root_key = Self::normalize_path_key(root_dir);
         let table = kind.table_name();
 
-        let mut pngs = Vec::new();
+        // Walk directories & capture (path, mtime_ns, size_bytes) in a single pass using DirEntry::metadata()
+        let mut pngs: Vec<(PathBuf, i64, i64)> = Vec::new();
         let mut stack = vec![root_dir.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.is_file()
-                    && p.extension()
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    stack.push(entry.path());
+                } else if ft.is_file() {
+                    let p = entry.path();
+                    if p.extension()
                         .and_then(|s| s.to_str())
                         .map(|s| s.eq_ignore_ascii_case("png"))
                         .unwrap_or(false)
-                {
-                    pngs.push(p);
+                    {
+                        let stamp = entry.metadata().ok().map(|meta| {
+                            let size = meta.len() as i64;
+                            let mtime_ns = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos() as i64)
+                                .unwrap_or(0);
+                            (mtime_ns, size)
+                        });
+                        if let Some((mtime_ns, size_bytes)) = stamp {
+                            pngs.push((p, mtime_ns, size_bytes));
+                        }
+                    }
                 }
             }
         }
-        pngs.sort();
-
-        let scan_gen = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(1);
+        pngs.sort_by(|a, b| a.0.cmp(&b.0));
 
         const CARD_META_VER: i32 = 3;
-        let mut existing: HashMap<String, (i64, i64, i32)> = HashMap::new();
+        let mut existing: HashMap<String, (i64, i64, i32, String, String)> = HashMap::new();
         {
-            let sql = format!("SELECT path, mtime_ns, size_bytes, meta_ver FROM {table} WHERE folder_root = ?1");
+            let sql = format!(
+                "SELECT path, mtime_ns, size_bytes, meta_ver, rel_dir, orig_path FROM {table} WHERE folder_root = ?1"
+            );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![&root_key], |r| {
                 Ok((
@@ -715,131 +791,242 @@ impl CardDatabase {
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i32>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?;
             for row in rows.flatten() {
-                existing.insert(row.0, (row.1, row.2, row.3));
+                existing.insert(row.0, (row.1, row.2, row.3, row.4, row.5));
             }
         }
 
-        {
-            let tx = conn.transaction()?;
-            let touch_sql = format!(
-                "UPDATE {table} SET scan_gen = ?2, rel_dir = ?3, orig_path = ?4 WHERE path = ?1"
-            );
-            let mut stmt_touch = tx.prepare_cached(&touch_sql)?;
-            let upsert_sql = format!(
-                "INSERT INTO {table} (path, orig_path, folder_root, rel_dir, name, nickname, sex, traits, mtime_ns, size_bytes, thumb_png, scan_gen, hair_rgb, eye_rgb, eye_rgb_r, bust_size, clothes_count, acc_count, meta_ver)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-                 ON CONFLICT(path) DO UPDATE SET
-                   orig_path = excluded.orig_path,
-                   folder_root = excluded.folder_root,
-                   rel_dir = excluded.rel_dir,
-                   name = excluded.name,
-                   nickname = excluded.nickname,
-                   sex = excluded.sex,
-                   traits = excluded.traits,
-                   mtime_ns = excluded.mtime_ns,
-                   size_bytes = excluded.size_bytes,
-                   thumb_png = excluded.thumb_png,
-                   scan_gen = excluded.scan_gen,
-                   hair_rgb = excluded.hair_rgb,
-                   eye_rgb = excluded.eye_rgb,
-                   eye_rgb_r = excluded.eye_rgb_r,
-                   bust_size = excluded.bust_size,
-                   clothes_count = excluded.clothes_count,
-                   acc_count = excluded.acc_count,
-                   meta_ver = excluded.meta_ver"
-            );
-            let mut stmt_upsert = tx.prepare_cached(&upsert_sql)?;
+        let mut seen: HashSet<String> = HashSet::with_capacity(pngs.len().min(max_cards));
+        let mut to_touch: Vec<(String, String, String)> = Vec::new();
+        let mut to_parse: Vec<(PathBuf, String, String, String, i64, i64)> = Vec::new();
 
-            for p in pngs.into_iter().take(max_cards) {
-                let pkey = Self::normalize_path_key(&p);
-                let orig_path = p.to_string_lossy().into_owned();
-                let Some((mtime_ns, size_bytes)) = Self::file_stamp(&p) else {
+        for (p, mtime_ns, size_bytes) in pngs.into_iter().take(max_cards) {
+            let pkey = Self::normalize_path_key(&p);
+            let orig_path = p.to_string_lossy().into_owned();
+            let rel_dir = Self::rel_dir_parts(root_dir, &p);
+            seen.insert(pkey.clone());
+
+            if let Some((em, es, emv, erel, eorig)) = existing.get(&pkey) {
+                let meta_ok = *em == mtime_ns
+                    && *es == size_bytes
+                    && (kind != CatalogKind::Cards || *emv >= CARD_META_VER);
+                if meta_ok {
+                    if *erel != rel_dir || *eorig != orig_path {
+                        to_touch.push((pkey, rel_dir, orig_path));
+                    }
                     continue;
-                };
-                let rel_dir = Self::rel_dir_parts(root_dir, &p);
-                let cached_ok = existing.get(&pkey).is_some_and(|&(em, es, emv)| {
-                    em == mtime_ns && es == size_bytes && (kind != CatalogKind::Cards || emv >= CARD_META_VER)
-                });
-                if cached_ok {
-                    stmt_touch.execute(params![&pkey, scan_gen, &rel_dir, &orig_path])?;
-                } else {
-                    let meta_opt = match kind {
-                        CatalogKind::Cards => peek_card_meta(&p).map(|s| {
-                            (
-                                s.name,
-                                s.nickname,
-                                s.sex,
-                                s.traits.join("\n"),
-                                s.thumb_png,
-                                s.hair_rgb,
-                                s.eye_rgb,
-                                s.eye_rgb_r,
-                                s.bust_size as f64,
-                                s.clothes_count,
-                                s.acc_count,
-                            )
-                        }),
-                        CatalogKind::Coordinates => peek_coordinate_meta(&p).map(|s| {
-                            (
-                                s.name,
-                                String::new(),
-                                1,
-                                String::new(),
-                                s.thumb_png,
-                                -1,
-                                -1,
-                                -1,
-                                -1.0f64,
-                                -1,
-                                -1,
-                            )
-                        }),
-                    };
-                    if let Some((
+                }
+            }
+            to_parse.push((p, pkey, orig_path, rel_dir, mtime_ns, size_bytes));
+        }
+
+        let removed: Vec<String> = existing
+            .keys()
+            .filter(|k| !seen.contains(*k))
+            .cloned()
+            .collect();
+
+        // Parse new/changed PNG cards in parallel across CPU cores!
+        type ParsedMetaRow = (
+            String, String, String, i64, i64,
+            String, String, i32, String, Vec<u8>,
+            i32, i32, i32, f64, i32, i32,
+        );
+        let parsed_upserts: Vec<ParsedMetaRow> = if to_parse.is_empty() {
+            Vec::new()
+        } else {
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 12))
+                .unwrap_or(4)
+                .min(to_parse.len());
+            let next_idx = AtomicUsize::new(0);
+            let to_parse_ref = &to_parse;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..n_workers)
+                    .map(|_| {
+                        let next_ref = &next_idx;
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if i >= to_parse_ref.len() {
+                                    break;
+                                }
+                                let (p, pkey, orig_path, rel_dir, mtime_ns, size_bytes) = &to_parse_ref[i];
+                                let meta_opt = match kind {
+                                    CatalogKind::Cards => peek_card_meta(p).map(|s| {
+                                        (
+                                            s.name,
+                                            s.nickname,
+                                            s.sex,
+                                            s.traits.join("\n"),
+                                            s.thumb_png,
+                                            s.hair_rgb,
+                                            s.eye_rgb,
+                                            s.eye_rgb_r,
+                                            s.bust_size as f64,
+                                            s.clothes_count,
+                                            s.acc_count,
+                                        )
+                                    }),
+                                    CatalogKind::Coordinates => peek_coordinate_meta(p).map(|s| {
+                                        (
+                                            s.name,
+                                            String::new(),
+                                            1,
+                                            String::new(),
+                                            s.thumb_png,
+                                            -1,
+                                            -1,
+                                            -1,
+                                            -1.0f64,
+                                            -1,
+                                            -1,
+                                        )
+                                    }),
+                                };
+                                if let Some((
+                                    name,
+                                    nickname,
+                                    sex,
+                                    traits_joined,
+                                    thumb_png,
+                                    hair_rgb,
+                                    eye_rgb,
+                                    eye_rgb_r,
+                                    bust_size,
+                                    clothes_count,
+                                    acc_count,
+                                )) = meta_opt
+                                {
+                                    local.push((
+                                        pkey.clone(),
+                                        orig_path.clone(),
+                                        rel_dir.clone(),
+                                        *mtime_ns,
+                                        *size_bytes,
+                                        name,
+                                        nickname,
+                                        sex,
+                                        traits_joined,
+                                        thumb_png,
+                                        hair_rgb,
+                                        eye_rgb,
+                                        eye_rgb_r,
+                                        bust_size,
+                                        clothes_count,
+                                        acc_count,
+                                    ));
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(to_parse.len());
+                for h in handles {
+                    if let Ok(v) = h.join() {
+                        all.extend(v);
+                    }
+                }
+                all
+            })
+        };
+
+        // Only open a write transaction when there are actual inserts, updates, or deletions!
+        if !to_touch.is_empty() || !parsed_upserts.is_empty() || !removed.is_empty() {
+            let scan_gen = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(1);
+            let tx = conn.transaction()?;
+            if !to_touch.is_empty() {
+                let touch_sql = format!(
+                    "UPDATE {table} SET scan_gen = ?2, rel_dir = ?3, orig_path = ?4 WHERE path = ?1"
+                );
+                let mut stmt_touch = tx.prepare_cached(&touch_sql)?;
+                for (pkey, rel_dir, orig_path) in &to_touch {
+                    stmt_touch.execute(params![pkey, scan_gen, rel_dir, orig_path])?;
+                }
+            }
+            if !parsed_upserts.is_empty() {
+                let upsert_sql = format!(
+                    "INSERT INTO {table} (path, orig_path, folder_root, rel_dir, name, nickname, sex, traits, mtime_ns, size_bytes, thumb_png, scan_gen, hair_rgb, eye_rgb, eye_rgb_r, bust_size, clothes_count, acc_count, meta_ver)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     ON CONFLICT(path) DO UPDATE SET
+                       orig_path = excluded.orig_path,
+                       folder_root = excluded.folder_root,
+                       rel_dir = excluded.rel_dir,
+                       name = excluded.name,
+                       nickname = excluded.nickname,
+                       sex = excluded.sex,
+                       traits = excluded.traits,
+                       mtime_ns = excluded.mtime_ns,
+                       size_bytes = excluded.size_bytes,
+                       thumb_png = excluded.thumb_png,
+                       scan_gen = excluded.scan_gen,
+                       hair_rgb = excluded.hair_rgb,
+                       eye_rgb = excluded.eye_rgb,
+                       eye_rgb_r = excluded.eye_rgb_r,
+                       bust_size = excluded.bust_size,
+                       clothes_count = excluded.clothes_count,
+                       acc_count = excluded.acc_count,
+                       meta_ver = excluded.meta_ver"
+                );
+                let mut stmt_upsert = tx.prepare_cached(&upsert_sql)?;
+                for (
+                    pkey,
+                    orig_path,
+                    rel_dir,
+                    mtime_ns,
+                    size_bytes,
+                    name,
+                    nickname,
+                    sex,
+                    traits_joined,
+                    thumb_png,
+                    hair_rgb,
+                    eye_rgb,
+                    eye_rgb_r,
+                    bust_size,
+                    clothes_count,
+                    acc_count,
+                ) in &parsed_upserts
+                {
+                    stmt_upsert.execute(params![
+                        pkey,
+                        orig_path,
+                        &root_key,
+                        rel_dir,
                         name,
                         nickname,
                         sex,
                         traits_joined,
+                        mtime_ns,
+                        size_bytes,
                         thumb_png,
+                        scan_gen,
                         hair_rgb,
                         eye_rgb,
                         eye_rgb_r,
                         bust_size,
                         clothes_count,
                         acc_count,
-                    )) = meta_opt
-                    {
-                        stmt_upsert.execute(params![
-                            &pkey,
-                            &orig_path,
-                            &root_key,
-                            &rel_dir,
-                            &name,
-                            &nickname,
-                            sex,
-                            &traits_joined,
-                            mtime_ns,
-                            size_bytes,
-                            &thumb_png,
-                            scan_gen,
-                            hair_rgb,
-                            eye_rgb,
-                            eye_rgb_r,
-                            bust_size,
-                            clothes_count,
-                            acc_count,
-                            CARD_META_VER
-                        ])?;
-                    }
+                        CARD_META_VER
+                    ])?;
                 }
             }
-            drop(stmt_touch);
-            drop(stmt_upsert);
-            let del_sql = format!("DELETE FROM {table} WHERE folder_root = ?1 AND scan_gen != ?2");
-            tx.execute(&del_sql, params![&root_key, scan_gen])?;
+            if !removed.is_empty() {
+                let del_sql = format!("DELETE FROM {table} WHERE path = ?1");
+                let mut stmt_del = tx.prepare_cached(&del_sql)?;
+                for rk in &removed {
+                    stmt_del.execute(params![rk])?;
+                }
+            }
             tx.commit()?;
         }
 
@@ -855,6 +1042,14 @@ impl CardDatabase {
     }
 
     pub fn load_kind_cached(&self, kind: CatalogKind, root_dir: &Path) -> rusqlite::Result<Vec<CardEntry>> {
+        if let Ok(mut guard) = self.read_conn.lock() {
+            if guard.is_none() {
+                *guard = self.connect().ok();
+            }
+            if let Some(conn) = guard.as_ref() {
+                return self.load_folder(conn, kind, root_dir);
+            }
+        }
         let conn = self.connect()?;
         self.load_folder(&conn, kind, root_dir)
     }
@@ -865,7 +1060,7 @@ impl CardDatabase {
 
         let mut aliases: HashMap<String, String> = HashMap::new();
         {
-            let mut stmt = conn.prepare("SELECT path, alias FROM card_aliases WHERE alias != ''")?;
+            let mut stmt = conn.prepare_cached("SELECT path, alias FROM card_aliases WHERE alias != ''")?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows.flatten() {
                 aliases.insert(row.0, row.1);
@@ -874,22 +1069,24 @@ impl CardDatabase {
 
         let mut tags_map: HashMap<String, Vec<String>> = HashMap::new();
         {
-            let mut stmt = conn.prepare("SELECT path, tag FROM card_tags ORDER BY tag COLLATE NOCASE")?;
+            let mut stmt = conn.prepare_cached("SELECT path, tag FROM card_tags ORDER BY tag COLLATE NOCASE")?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows.flatten() {
                 tags_map.entry(row.0).or_default().push(row.1);
             }
         }
 
+        // Do NOT fetch `thumb_png` blobs here (saves reading 200+ MB from SQLite on every folder switch!).
+        // Thumbnails are loaded lazily on demand for visible viewport tiles via `load_thumb_png` / `load_thumbs_batch`.
         let mut out = Vec::new();
         let sql = format!(
-            "SELECT path, orig_path, rel_dir, name, nickname, traits, thumb_png,
+            "SELECT path, orig_path, rel_dir, name, nickname, traits,
                     hair_rgb, eye_rgb, eye_rgb_r, bust_size, clothes_count, acc_count
              FROM {table}
              WHERE folder_root = ?1
              ORDER BY rel_dir ASC, name COLLATE NOCASE ASC"
         );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![&root_key], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -898,13 +1095,12 @@ impl CardDatabase {
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
-                r.get::<_, Vec<u8>>(6)?,
+                r.get::<_, i32>(6)?,
                 r.get::<_, i32>(7)?,
                 r.get::<_, i32>(8)?,
-                r.get::<_, i32>(9)?,
-                r.get::<_, f64>(10)? as f32,
+                r.get::<_, f64>(9)? as f32,
+                r.get::<_, i32>(10)?,
                 r.get::<_, i32>(11)?,
-                r.get::<_, i32>(12)?,
             ))
         })?;
         for row in rows.flatten() {
@@ -915,7 +1111,6 @@ impl CardDatabase {
                 name,
                 nickname,
                 traits_raw,
-                thumb_png,
                 hair_rgb,
                 eye_rgb,
                 eye_rgb_r,
@@ -939,8 +1134,8 @@ impl CardDatabase {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .collect();
-            let alias = aliases.get(&pkey).cloned().unwrap_or_default();
-            let user_tags = tags_map.get(&pkey).cloned().unwrap_or_default();
+            let alias = aliases.remove(&pkey).unwrap_or_default();
+            let user_tags = tags_map.remove(&pkey).unwrap_or_default();
             out.push(CardEntry {
                 path: full_path,
                 path_key: pkey,
@@ -951,7 +1146,7 @@ impl CardDatabase {
                 nickname,
                 traits,
                 user_tags,
-                thumb_png,
+                thumb_png: Vec::new(),
                 hair_rgb,
                 eye_rgb,
                 eye_rgb_r,

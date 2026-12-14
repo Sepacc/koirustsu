@@ -55,6 +55,7 @@ struct CachedTexture {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     byte_size: usize,
+    last_used: u64,
 }
 
 pub struct CameraState {
@@ -148,6 +149,7 @@ pub struct SceneRenderer {
     cache_dir: PathBuf,
     tex_cache: HashMap<(String, bool), CachedTexture>,
     tex_cache_bytes: usize,
+    tex_cache_gen: u64,
     draw_items: Vec<GpuDrawItem>,
 }
 
@@ -558,6 +560,7 @@ impl SceneRenderer {
             cache_dir: cache_dir.to_path_buf(),
             tex_cache: HashMap::new(),
             tex_cache_bytes: 0,
+            tex_cache_gen: 0,
             draw_items: Vec::new(),
         }
     }
@@ -671,6 +674,7 @@ impl SceneRenderer {
             _texture: tex,
             view,
             byte_size,
+            last_used: 0,
         }
     }
 
@@ -727,6 +731,7 @@ impl SceneRenderer {
             _texture: tex,
             view,
             byte_size,
+            last_used: 0,
         }
     }
 
@@ -766,7 +771,7 @@ impl SceneRenderer {
         buf
     }
 
-    fn collect_submesh_tex_keys(submeshes: &[RenderSubmesh]) -> std::collections::HashSet<(String, bool)> {
+    pub(crate) fn collect_submesh_tex_keys(submeshes: &[RenderSubmesh]) -> std::collections::HashSet<(String, bool)> {
         let mut keys = std::collections::HashSet::new();
         let mut push_k = |p: &str, srgb: bool| {
             if !p.is_empty() {
@@ -802,74 +807,130 @@ impl SceneRenderer {
         keys
     }
 
-    pub fn set_meshes(&mut self, submeshes: &[RenderSubmesh]) {
-        let needed_keys = Self::collect_submesh_tex_keys(submeshes);
-        if self.tex_cache_bytes > 256 * 1024 * 1024 || self.tex_cache.len() > 96 {
-            self.tex_cache.retain(|k, _| needed_keys.contains(k));
-            self.tex_cache_bytes = self.tex_cache.values().map(|t| t.byte_size).sum();
+    pub(crate) fn decode_textures_parallel(
+        items: Vec<(PathBuf, Vec<(String, bool)>)>,
+        max_dim: u32,
+    ) -> Vec<(Vec<(String, bool)>, Result<image::RgbaImage, String>)> {
+        if items.is_empty() {
+            return Vec::new();
         }
-        let mut to_decode: Vec<(String, bool, PathBuf)> = Vec::new();
+        let decode_one = |resolved: &PathBuf| -> Result<image::RgbaImage, String> {
+            let bytes = std::fs::read(resolved).map_err(|e| format!("{}: {e}", resolved.display()))?;
+            let im = image::load_from_memory(&bytes)
+                .map_err(|e| format!("{}: {e}", resolved.display()))?;
+            let (w, h) = (im.width(), im.height());
+            let im = if w > max_dim || h > max_dim {
+                im.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+            } else {
+                im
+            };
+            // `into_rgba8()` moves Rgba8 images with ZERO copy/reallocation!
+            Ok(im.into_rgba8())
+        };
+        if items.len() == 1 {
+            let (resolved, keys) = items.into_iter().next().unwrap();
+            let res = decode_one(&resolved);
+            return vec![(keys, res)];
+        }
+        // Pre-order by estimated pixel count (24-byte PNG IHDR) or file size in parallel?
+        // Actually reading PNG IHDR takes 1 syscall; instead, group card_tex (me/ksox often 2K-4K)
+        // and larger filenames first with ZERO main-thread syscalls, then steal dynamically!
+        let mut ordered = items;
+        ordered.sort_by_key(|(p, _)| {
+            let s = p.to_string_lossy();
+            if s.contains("_me_") || s.contains("_ksox_") || s.contains("_kcox_") {
+                0u8
+            } else if s.contains("_n.") || s.contains("_md.") || s.contains("_mc.") || s.contains("_t.") {
+                1u8
+            } else {
+                2u8
+            }
+        });
+        let n_workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 12))
+            .unwrap_or(4)
+            .min(ordered.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slice = &ordered;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..n_workers)
+                .map(|_| {
+                    let next_ref = &next_idx;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= slice.len() {
+                                break;
+                            }
+                            let (ref resolved, ref keys) = slice[i];
+                            local.push((keys.clone(), decode_one(resolved)));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(ordered.len());
+            for h in handles {
+                if let Ok(v) = h.join() {
+                    all.extend(v);
+                }
+            }
+            all
+        })
+    }
+
+    pub fn set_meshes(&mut self, submeshes: &[RenderSubmesh]) {
+        self.tex_cache_gen = self.tex_cache_gen.wrapping_add(1);
+        let cur_gen = self.tex_cache_gen;
+        let needed_keys = Self::collect_submesh_tex_keys(submeshes);
+
+        // Touch currently used textures for LRU tracking & deduplicate missing textures by resolved PathBuf!
+        let mut by_resolved: HashMap<PathBuf, Vec<(String, bool)>> = HashMap::new();
         for (p, srgb) in &needed_keys {
             let k = (p.clone(), *srgb);
-            if !self.tex_cache.contains_key(&k) {
+            if let Some(ct) = self.tex_cache.get_mut(&k) {
+                ct.last_used = cur_gen;
+            } else {
                 let resolved = self.resolve_tex_path(p);
-                to_decode.push((p.clone(), *srgb, resolved));
+                by_resolved.entry(resolved).or_default().push(k);
             }
         }
-        if !to_decode.is_empty() {
+
+        // True LRU eviction: keep up to 512 MiB / 512 textures so card & outfit switches hit GPU cache!
+        const MAX_TEX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+        const MAX_TEX_CACHE_COUNT: usize = 512;
+        if self.tex_cache_bytes > MAX_TEX_CACHE_BYTES || self.tex_cache.len() > MAX_TEX_CACHE_COUNT {
+            let mut evict_cands: Vec<((String, bool), u64, usize)> = self
+                .tex_cache
+                .iter()
+                .filter(|(k, _)| !needed_keys.contains(*k))
+                .map(|(k, v)| (k.clone(), v.last_used, v.byte_size))
+                .collect();
+            evict_cands.sort_by_key(|&(_, lu, _)| lu);
+            for (k, _, bsz) in evict_cands {
+                if self.tex_cache_bytes <= MAX_TEX_CACHE_BYTES * 3 / 4
+                    && self.tex_cache.len() <= MAX_TEX_CACHE_COUNT * 3 / 4
+                {
+                    break;
+                }
+                if self.tex_cache.remove(&k).is_some() {
+                    self.tex_cache_bytes = self.tex_cache_bytes.saturating_sub(bsz);
+                }
+            }
+        }
+
+        if !by_resolved.is_empty() {
             let max_dim = self.device.limits().max_texture_dimension_2d.max(1024);
-            let decode_one = |resolved: &PathBuf| -> Result<image::RgbaImage, String> {
-                let im = image::open(resolved).map_err(|e| format!("{}: {e}", resolved.display()))?;
-                let (w, h) = (im.width(), im.height());
-                let im = if w > max_dim || h > max_dim {
-                    im.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
-                } else {
-                    im
-                };
-                Ok(im.to_rgba8())
-            };
-            let decoded: Vec<Vec<(String, bool, Option<image::RgbaImage>, String)>> =
-                if to_decode.len() == 1 {
-                    let (p, srgb, resolved) = to_decode.into_iter().next().unwrap();
-                    let r = match decode_one(&resolved) {
-                        Ok(rgba) => (p, srgb, Some(rgba), String::new()),
-                        Err(e) => (p, srgb, None, e),
-                    };
-                    vec![vec![r]]
-                } else {
-                    let n_workers = std::thread::available_parallelism()
-                        .map(|n| n.get().clamp(2, 8))
-                        .unwrap_or(4)
-                        .min(to_decode.len());
-                    let chunk_sz = (to_decode.len() + n_workers - 1) / n_workers;
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = to_decode
-                            .chunks(chunk_sz)
-                            .map(|chunk| {
-                                scope.spawn(move || {
-                                    chunk
-                                        .iter()
-                                        .map(|(p, srgb, resolved)| match decode_one(resolved) {
-                                            Ok(rgba) => (p.clone(), *srgb, Some(rgba), String::new()),
-                                            Err(e) => (p.clone(), *srgb, None, e),
-                                        })
-                                        .collect::<Vec<_>>()
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().unwrap_or_default())
-                            .collect()
-                    })
-                };
+            let items: Vec<(PathBuf, Vec<(String, bool)>)> = by_resolved.into_iter().collect();
+            let decoded = Self::decode_textures_parallel(items, max_dim);
             let mut uploaded_in_batch = 0usize;
-            for batch in decoded {
-                for (path, srgb, rgba_opt, err_msg) in batch {
-                    match rgba_opt {
-                        Some(rgba) => {
-                            let (w, h) = rgba.dimensions();
-                            let ct = Self::upload_rgba_texture(
+            for (keys, res) in decoded {
+                match res {
+                    Ok(rgba) => {
+                        let (w, h) = rgba.dimensions();
+                        for (path, srgb) in keys {
+                            let mut ct = Self::upload_rgba_texture(
                                 &self.device,
                                 &self.queue,
                                 &path,
@@ -878,14 +939,17 @@ impl SceneRenderer {
                                 &rgba,
                                 srgb,
                             );
+                            ct.last_used = cur_gen;
                             self.tex_cache_bytes += ct.byte_size;
                             self.tex_cache.insert((path, srgb), ct);
                             uploaded_in_batch += 1;
-                            if uploaded_in_batch % 8 == 0 {
+                            if uploaded_in_batch % 16 == 0 {
                                 self.queue.submit(std::iter::empty());
                             }
                         }
-                        None => {
+                    }
+                    Err(err_msg) => {
+                        for (path, _) in keys {
                             crate::logger::warn_once(
                                 format!("tex_decode:{path}"),
                                 "renderer",
