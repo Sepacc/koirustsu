@@ -26,6 +26,15 @@ impl Default for StudioChangeAmount {
     }
 }
 
+impl StudioChangeAmount {
+    /// Converts Unity Euler degrees (`Z -> X -> Y` intrinsic) into a unit `Quat`.
+    pub fn quat(&self) -> Quat {
+        Quat::from_rotation_y(self.rot_deg[1].to_radians())
+            * Quat::from_rotation_x(self.rot_deg[0].to_radians())
+            * Quat::from_rotation_z(self.rot_deg[2].to_radians())
+    }
+}
+
 /// Parsed Koikatsu Studio pose (`.dat` saved by Studio's Pose Control).
 #[derive(Debug, Clone)]
 pub struct StudioPose {
@@ -186,6 +195,87 @@ pub fn parse_studio_pose_dat(bytes: &[u8]) -> Result<StudioPose, String> {
     if version >= 101 && cur.pos + 4 <= bytes.len() {
         for flag in &mut trailing_flags {
             *flag = cur.read_bool()?;
+        }
+    }
+
+    // Exact port of `KK_Fix_PoseLoad.dll` (`IllusionFixes.PoseLoad`):
+    // AI-Shoujo / HS2 `.dat` poses store right-hand base fingers (`22/25/28/31/34`) unflipped
+    // around X (0 deg instead of Koikatsu's 180 deg rest orientation), opposite Z signs on
+    // right-hand mid/tip fingers, unrotated thumb bases (`22/37`), and breast IDs `326..336`.
+    // Without conversion, loading them on a Koikatsu rig twists the right palm/fingers 180 deg!
+    let has_ai_breast_ids = fk_entries.keys().any(|&k| matches!(k, 326..=330 | 332..=336));
+    let has_ai_extra_ids = fk_entries.keys().any(|&k| k >= 300);
+    let unity_euler_q = |deg: [f32; 3]| -> Quat {
+        Quat::from_rotation_y(deg[1].to_radians())
+            * Quat::from_rotation_x(deg[0].to_radians())
+            * Quat::from_rotation_z(deg[2].to_radians())
+    };
+    let quat_to_unity_deg = |q: Quat| -> [f32; 3] {
+        let (ry, rx, rz) = q.normalize().to_euler(glam::EulerRot::YXZ);
+        [
+            rx.to_degrees().rem_euclid(360.0),
+            ry.to_degrees().rem_euclid(360.0),
+            rz.to_degrees().rem_euclid(360.0),
+        ]
+    };
+    let trim_rot = |r: [f32; 3]| -> [f32; 3] {
+        [
+            r[0].rem_euclid(360.0),
+            r[1].rem_euclid(360.0),
+            r[2].rem_euclid(360.0),
+        ]
+    };
+
+    let unflipped_r_fingers = [25, 28, 31, 34]
+        .iter()
+        .filter(|id| {
+            fk_entries.get(id).is_some_and(|ca| {
+                let q = unity_euler_q(ca.rot_deg);
+                q.w.abs() > 0.65 && q.x.abs() < 0.55
+            })
+        })
+        .count();
+    let needs_ai_hs2_fix = has_ai_breast_ids || has_ai_extra_ids || unflipped_r_fingers >= 2;
+
+    if has_ai_breast_ids {
+        for (src_id, dst_id) in [
+            (326, 53),
+            (327, 54),
+            (328, 55),
+            (329, 56),
+            (330, 57),
+            (332, 59),
+            (333, 60),
+            (334, 61),
+            (335, 62),
+            (336, 63),
+        ] {
+            if let Some(ca) = fk_entries.remove(&src_id) {
+                fk_entries.insert(dst_id, ca);
+            }
+        }
+    }
+
+    if needs_ai_hs2_fix {
+        let thumb_base_off = unity_euler_q([90.0, 10.0, -20.0]);
+        let thumb_mid_off = unity_euler_q([0.0, 0.0, 30.0]);
+        for (&id, ca) in fk_entries.iter_mut() {
+            let mut r = ca.rot_deg;
+            if matches!(id, 22 | 25 | 28 | 31 | 34) {
+                r = trim_rot([-r[0], 180.0 + r[1], 180.0 - r[2]]);
+            } else if matches!(id, 23 | 26 | 29 | 32 | 35 | 24 | 27 | 30 | 33 | 36) {
+                r = trim_rot([r[0], -r[1], -r[2]]);
+            }
+            if matches!(id, 37 | 22) {
+                let q = unity_euler_q(r) * thumb_base_off;
+                r = quat_to_unity_deg(q);
+            } else if matches!(id, 38 | 23) {
+                let q = unity_euler_q([0.0, 0.0, -r[1]]) * thumb_mid_off;
+                r = quat_to_unity_deg(q);
+            } else if matches!(id, 39 | 24) {
+                r = trim_rot([0.0, 0.0, -r[1]]);
+            }
+            ca.rot_deg = r;
         }
     }
 
@@ -427,5 +517,45 @@ mod tests {
         assert!((p.y - 0.5).abs() < 1e-4, "expected mid Y=0.5, got {}", p.y);
         assert!(rot.unwrap().length() > 0.999);
         assert!(scl.is_none());
+    }
+
+    #[test]
+    fn ai_hs2_dat_pose_converts_right_hand_to_koikatsu_axes() {
+        let vible_path = Path::new(r"E:\koikatsu\UserData\studio\pose\~Vible\vible standing v0.4\2021_0922_0051_21_248.dat");
+        if vible_path.exists() {
+            let pose = load_studio_pose(vible_path).expect("parse vible154");
+            // AI/HS2 right base fingers (index01_R=25, middle01_R=28, ring01_R=31, little01_R=34)
+            // must be flipped to Koikatsu's 180-deg X rest axis (|qx| > 0.70, not identity qw~1).
+            for id in [25i32, 28, 31, 34] {
+                let ca = pose.fk_entries.get(&id).unwrap_or_else(|| panic!("missing finger {id}"));
+                let q = ca.quat();
+                assert!(
+                    q.x.abs() > 0.70,
+                    "vible154 right base finger {id} should have KK 180deg X orientation, got rot={:?} q={q:?}",
+                    ca.rot_deg
+                );
+            }
+            // AI/HS2 breast IDs (326..336) should be remapped to KK (53..63)
+            assert!(
+                !pose.fk_entries.contains_key(&326) && !pose.fk_entries.contains_key(&332),
+                "AI/HS2 breast IDs should be remapped to KK IDs"
+            );
+        }
+
+        // Native KK pose (Bee.dat) already has KK right-hand base orientation and must stay intact.
+        let bee_path = Path::new(r"E:\koikatsu\UserData\studio\pose\~Duck\v11 Kyle\Bathing\Bee.dat");
+        if bee_path.exists() {
+            let pose = load_studio_pose(bee_path).expect("parse Bee.dat");
+            for id in [25i32, 28, 31, 34] {
+                if let Some(ca) = pose.fk_entries.get(&id) {
+                    let q = ca.quat();
+                    assert!(
+                        q.x.abs() > 0.70,
+                        "native KK Bee.dat right base finger {id} must retain KK orientation, got rot={:?} q={q:?}",
+                        ca.rot_deg
+                    );
+                }
+            }
+        }
     }
 }

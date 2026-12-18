@@ -2,6 +2,7 @@
 
 mod app;
 mod backend;
+mod capture;
 mod card;
 mod db;
 mod logger;
@@ -16,6 +17,10 @@ use app::KoiRustsuApp;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    if let Some(code) = capture::maybe_run_cli_capture() {
+        std::process::exit(code);
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("koiRUSTsu — Koikatsu 3D Character Card Viewer")

@@ -1788,7 +1788,9 @@ impl SceneRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1997,26 +1999,27 @@ impl SceneRenderer {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
-    #[cfg(test)]
-    pub fn ensure_offscreen_for_test(&mut self, width: u32, height: u32) {
+    pub fn ensure_offscreen_target(&mut self, width: u32, height: u32) {
         let w = width.max(64);
         let h = height.max(64);
         if self.target_size == [w, h] && self.color_view.is_some() {
             return;
         }
         let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("test_color"),
+            label: Some("offscreen_color"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let msaa_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("test_msaa"),
+            label: Some("offscreen_msaa"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: MSAA_SAMPLES,
@@ -2027,7 +2030,7 @@ impl SceneRenderer {
         });
         let msaa_view = msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("test_depth"),
+            label: Some("offscreen_depth"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: MSAA_SAMPLES,
@@ -2042,6 +2045,84 @@ impl SceneRenderer {
         self.msaa_view = Some(msaa_view);
         self.depth_view = Some(depth_view);
         self.target_size = [w, h];
+    }
+
+    #[cfg(test)]
+    pub fn ensure_offscreen_for_test(&mut self, width: u32, height: u32) {
+        self.ensure_offscreen_target(width, height);
+    }
+
+    /// Reads back the resolved offscreen RGBA8 (sRGB) render target to CPU memory.
+    pub fn read_target_rgba8(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        let Some(tex) = &self.color_tex else {
+            return Err("render target not initialized".into());
+        };
+        let [w, h] = self.target_size;
+        if w == 0 || h == 0 {
+            return Err("render target has zero size".into());
+        }
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = padded_bpr as u64 * h as u64;
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport_readback_staging"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("viewport_readback_encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| format!("readback recv error: {e}"))?
+            .map_err(|e| format!("readback map error: {e}"))?;
+
+        let data = slice.get_mapped_range();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        let src_stride = padded_bpr as usize;
+        let dst_stride = unpadded_bpr as usize;
+        for row in 0..(h as usize) {
+            let s0 = row * src_stride;
+            let d0 = row * dst_stride;
+            out[d0..d0 + dst_stride].copy_from_slice(&data[s0..s0 + dst_stride]);
+        }
+        drop(data);
+        staging.unmap();
+        Ok((w, h, out))
     }
 }
 

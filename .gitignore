@@ -12,6 +12,8 @@ venv/
 # Runtime cache, SQLite databases & logs
 /cache/
 /logs/
+/captures/
+config.json
 *.db
 *.db-shm
 *.db-wal

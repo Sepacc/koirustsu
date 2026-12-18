@@ -654,7 +654,11 @@ impl DynamicBoneSolver {
             let world_r = col.radius * lat_scale;
             let ctr = Vec3::from(col.center);
             let is_cap = col.height > col.radius * 2.0 + 1e-4;
-            let skirt_margin = if col.bone.contains("siri") { 0.004 * char_scale } else { 0.0 };
+            let skirt_margin = if col.bone.contains("siri") {
+                0.004 * char_scale
+            } else {
+                0.0
+            };
             let eff_r = world_r + skirt_margin;
             if is_cap {
                 let dir_v = match col.direction {
@@ -700,14 +704,105 @@ impl DynamicBoneSolver {
                 bound: 0,
             });
         }
+        // Anatomical shin/calf capsules (`cf_hit_leg_L/R`) ONLY when the thigh is raised/bent
+        // (sitting/squatting poses where folded shins tuck beneath the thighs into the skirt hem).
+        // Leaves standing poses 100% untouched.
+        for (thigh_b, knee_b, ankle_b, scl_b, col_name) in [
+            ("cf_j_thigh00_L", "cf_j_leg01_L", "cf_j_leg03_L", "cf_s_leg02_L", "cf_hit_leg_L"),
+            ("cf_j_thigh00_R", "cf_j_leg01_R", "cf_j_leg03_R", "cf_s_leg02_R", "cf_hit_leg_R"),
+        ] {
+            if let (Some(tm), Some(km), Some(am)) = (
+                world_map.get(thigh_b),
+                world_map.get(knee_b),
+                world_map.get(ankle_b),
+            ) {
+                let tp = tm.col(3).truncate();
+                let kp = km.col(3).truncate();
+                let ap = am.col(3).truncate();
+                let thigh_dir = (kp - tp).normalize_or_zero();
+                // Raised thigh (sitting/squatting/high-kick): thigh points well above straight-down (-Y)
+                if thigh_dir.y > -0.65 && kp.distance_squared(ap) > (0.10 * char_scale) * (0.10 * char_scale) {
+                    let leg_lat = world_map
+                        .get(scl_b)
+                        .map(|m| m.col(0).truncate().length().max(m.col(2).truncate().length()))
+                        .unwrap_or(char_scale)
+                        .clamp(0.2 * char_scale, 2.5 * char_scale);
+                    out.push(WorldCollider {
+                        bone: col_name.to_string(),
+                        p0: kp.lerp(ap, 0.12),
+                        p1: kp.lerp(ap, 0.88),
+                        radius: 0.052 * leg_lat,
+                        is_capsule: true,
+                        bound: 0,
+                    });
+                }
+            }
+        }
         out
     }
 
     fn collide_particle(pos: &mut Vec3, p_radius: f32, is_skirt: bool, colliders: &[WorldCollider]) {
-        for c in colliders {
-            if is_skirt && !(c.bone.contains("siri") || c.bone.contains("thigh") || c.bone.contains("leg")) {
-                continue;
+        if is_skirt {
+            // Smooth, C1-continuous multi-collider resolution prevents left/right thigh ping-pong
+            // jitter when sitting with thighs pressed together (overlapping L/R thigh capsules).
+            for _sub in 0..4 {
+                let mut push_sum = Vec3::ZERO;
+                let mut weight_sum = 0.0f32;
+                let mut max_pen = 0.0f32;
+                for c in colliders {
+                    if !(c.bone.contains("siri") || c.bone.contains("thigh") || c.bone.contains("leg")) {
+                        continue;
+                    }
+                    let r = c.radius + p_radius;
+                    let r2 = r * r;
+                    let closest = if c.is_capsule {
+                        let d = c.p1 - c.p0;
+                        let d2 = d.length_squared();
+                        if d2 > 1e-8 {
+                            let t = ((*pos - c.p0).dot(d) / d2).clamp(0.0, 1.0);
+                            c.p0 + d * t
+                        } else {
+                            c.p0
+                        }
+                    } else {
+                        c.p0
+                    };
+                    let delta = *pos - closest;
+                    let dist2 = delta.length_squared();
+                    if c.bound == 0 && dist2 < r2 {
+                        let dist = dist2.sqrt();
+                        let pen = r - dist;
+                        let dir = if dist > 1e-5 {
+                            delta / dist
+                        } else if c.bone.contains("thigh") || c.bone.contains("leg") {
+                            Vec3::new(0.0, 0.7, 0.7).normalize()
+                        } else {
+                            Vec3::NEG_Z
+                        };
+                        push_sum += dir * pen;
+                        weight_sum += pen;
+                        max_pen = max_pen.max(pen);
+                    } else if c.bound != 0 && dist2 > r2 && dist2 > 1e-10 {
+                        *pos = closest + (delta / dist2.sqrt()) * r;
+                    }
+                }
+                if weight_sum <= 1e-6 {
+                    break;
+                }
+                let push_len = push_sum.length();
+                if push_len > 1e-6 {
+                    // Continuous blend: equals `push_sum` for 1 collider; smoothly scales to
+                    // `max_pen` along the net non-canceling direction when 2+ colliders overlap!
+                    let step_len = push_len.max(max_pen * (1.0 - (push_len / weight_sum)).clamp(0.0, 1.0) + push_len * (push_len / weight_sum));
+                    *pos += (push_sum / push_len) * step_len.min(max_pen * 1.15);
+                } else {
+                    // Exact symmetric pinch between L & R thighs: lift smoothly up & forward
+                    *pos += Vec3::new(0.0, max_pen * 0.85, max_pen * 0.52);
+                }
             }
+            return;
+        }
+        for c in colliders {
             let r = c.radius + p_radius;
             let r2 = r * r;
             let closest = if c.is_capsule {
@@ -1007,6 +1102,10 @@ impl DynamicBoneSolver {
         let total_force = ((Vec3::from(db.gravity) + Vec3::from(db.force)) * char_scale)
             .clamp_length_max(0.015 * char_scale);
 
+        // Detect sitting/squatting poses (where shin colliders `cf_hit_leg_*` are active) so we
+        // only relax vertical gravity pull on raised thighs without altering standing skirt drape!
+        let sitting_skirt_pose = is_skirt && colliders.iter().any(|c| c.bone.starts_with("cf_hit_leg_"));
+
         let steps = settle_iters.max(1);
         let mut collided = vec![false; n];
         for s_idx in 0..steps {
@@ -1029,7 +1128,10 @@ impl DynamicBoneSolver {
                 } else {
                     (p.pos - p.prev_pos) * dt_ratio * damp_fac
                 };
-                let deadzone = if is_skirt { 0.0 } else { 0.00018 * char_scale };
+                if is_skirt {
+                    vel = vel.clamp_length_max(if sitting_skirt_pose { 0.008 * char_scale } else { 0.016 * char_scale });
+                }
+                let deadzone = if is_skirt { 0.00015 * char_scale } else { 0.00018 * char_scale };
                 if deadzone > 0.0 && vel.length_squared() < deadzone * deadzone {
                     vel = Vec3::ZERO;
                 }
@@ -1038,7 +1140,7 @@ impl DynamicBoneSolver {
             }
 
             // Constraint + Collider passes
-            let passes = if !is_skirt && is_acc { 4 } else { 2 };
+            let passes = if is_skirt || is_acc { 4 } else { 2 };
             let mut delta_q = vec![Quat::IDENTITY; n];
             collided.fill(false);
             for pass in 0..passes {
@@ -1053,10 +1155,18 @@ impl DynamicBoneSolver {
                         continue;
                     }
                     let is_stub = !is_skirt && seg_len < 0.025 * char_scale;
+                    let parent_on_sitting_thigh = sitting_skirt_pose && collided[pi];
                     // Preserve Koikatsu's authored skirt shape at the hip while damping upper-segment collision
-                    // cascade and letting lower skirt segments drape naturally under gravity instead of ballooning.
+                    // cascade in standing poses, and following thigh-deflected upper segments smoothly when sitting.
                     let inherited_q = if is_skirt && i >= 2 {
-                        Quat::IDENTITY.slerp(delta_q[pi], if i == 2 { 0.14 } else { 0.08 })
+                        let follow_w = if parent_on_sitting_thigh {
+                            0.50
+                        } else if i == 2 {
+                            0.14
+                        } else {
+                            0.08
+                        };
+                        Quat::IDENTITY.slerp(delta_q[pi], follow_w)
                     } else {
                         delta_q[pi]
                     };
@@ -1066,18 +1176,25 @@ impl DynamicBoneSolver {
                         let down_dir = Vec3::new(rest_dir.x * flare_keep, -seg_len, rest_dir.z * flare_keep)
                             .normalize_or_zero()
                             * seg_len;
-                        let drape_w = if i == 1 {
+                        let mut drape_w = if i == 1 {
                             0.10
                         } else if i == 2 {
                             0.42
                         } else {
                             0.72
                         };
+                        if parent_on_sitting_thigh {
+                            drape_w *= 0.25;
+                        }
                         target_dir = target_dir.lerp(down_dir, drape_w).normalize_or_zero() * seg_len;
                     }
                     let expected = chain.particles[pi].pos + target_dir;
                     if pass == 0 {
-                        let mut spring_w = spring_step_w;
+                        let mut spring_w = if sitting_skirt_pose {
+                            spring_step_w.min(0.18)
+                        } else {
+                            spring_step_w
+                        };
                         let mut eff_stiff = if is_skirt { stiff * 0.35 } else { stiff };
                         if is_stub {
                             spring_w = spring_w.max(0.75);
@@ -1125,9 +1242,36 @@ impl DynamicBoneSolver {
                 }
             }
             for i in 1..n {
+                if sitting_skirt_pose && !is_settling && settle_iters == 0 {
+                    // Temporal smoothing on collided sitting-pose skirt particles eliminates
+                    // frame-to-frame flutter when thighs shift slightly during breathing loops.
+                    let prev = chain.particles[i].prev_pos;
+                    let cur = chain.particles[i].pos;
+                    let delta = cur - prev;
+                    let max_step = 0.012 * char_scale;
+                    if delta.length_squared() > max_step * max_step {
+                        let p_rad = chain.particles[i].radius;
+                        chain.particles[i].pos = prev + delta.normalize() * max_step;
+                        Self::collide_particle(&mut chain.particles[i].pos, p_rad, true, colliders);
+                        if let Some(pi) = chain.particles[i].parent {
+                            let pp = chain.particles[pi].pos;
+                            let seg_len = (rest_pos[i] - rest_pos[pi]).length();
+                            let d = (chain.particles[i].pos - pp).normalize_or_zero();
+                            if d.length_squared() > 0.5 && seg_len > 1e-6 {
+                                chain.particles[i].pos = pp + d * seg_len;
+                            }
+                        }
+                    }
+                }
                 if collided[i] {
-                    chain.particles[i].prev_pos =
-                        chain.particles[i].prev_pos.lerp(chain.particles[i].pos, 0.70);
+                    if is_skirt {
+                        // Kill collision-induced bounce velocity completely so animated sitting
+                        // poses never jitter/explode against thigh colliders.
+                        chain.particles[i].prev_pos = chain.particles[i].pos;
+                    } else {
+                        chain.particles[i].prev_pos =
+                            chain.particles[i].prev_pos.lerp(chain.particles[i].pos, 0.70);
+                    }
                 }
             }
         }
@@ -5428,7 +5572,9 @@ impl RigAssets {
                          match_bone: &dyn Fn(&str) -> bool,
                          min_clearance: f32,
                          max_inset: f32,
-                         max_tan: f32| {
+                         max_tan: f32,
+                         sample_tris: bool,
+                         min_ndot: f32| {
             let cell = 0.032 * char_scale;
             let inv_cell = 1.0 / cell;
             let max_tan2 = max_tan * max_tan;
@@ -5442,13 +5588,34 @@ impl RigAssets {
                 if sm.transparent_overlay || sm.kind != 0 || !match_cloth(&sm.name) {
                     continue;
                 }
-                raw_pts.reserve(sm.vertices.len());
+                raw_pts.reserve(sm.vertices.len() + if sample_tris { sm.indices.len() / 3 * 4 } else { 0 });
                 for v in &sm.vertices {
                     let p = Vec3::from(v.position);
                     let n = Vec3::from(v.normal).normalize_or_zero();
                     bb_min = bb_min.min(p);
                     bb_max = bb_max.max(p);
                     raw_pts.push((p, n));
+                }
+                if sample_tris {
+                    for tri in sm.indices.chunks_exact(3) {
+                        let (a, b, c) = (
+                            &sm.vertices[tri[0] as usize],
+                            &sm.vertices[tri[1] as usize],
+                            &sm.vertices[tri[2] as usize],
+                        );
+                        let (pa, pb, pc) = (Vec3::from(a.position), Vec3::from(b.position), Vec3::from(c.position));
+                        let (na, nb, nc) = (Vec3::from(a.normal), Vec3::from(b.normal), Vec3::from(c.normal));
+                        for (p, n) in [
+                            ((pa + pb + pc) / 3.0, (na + nb + nc).normalize_or_zero()),
+                            ((pa + pb) * 0.5, (na + nb).normalize_or_zero()),
+                            ((pb + pc) * 0.5, (nb + nc).normalize_or_zero()),
+                            ((pc + pa) * 0.5, (nc + na).normalize_or_zero()),
+                        ] {
+                            bb_min = bb_min.min(p);
+                            bb_max = bb_max.max(p);
+                            raw_pts.push((p, n));
+                        }
+                    }
                 }
             }
             if raw_pts.is_empty() {
@@ -5533,7 +5700,7 @@ impl RigAssets {
                             let start = counts[xy_off + z0] as usize;
                             let end = counts[xy_off + (z1 as usize) + 1] as usize;
                             for &(q, nq) in &sorted_pts[start..end] {
-                                if n.dot(nq) <= 0.30 {
+                                if n.dot(nq) <= min_ndot {
                                     continue;
                                 }
                                 let d = q - p;
@@ -5585,6 +5752,8 @@ impl RigAssets {
                 0.0055 * char_scale,
                 0.016 * char_scale,
                 0.018 * char_scale,
+                false,
+                0.30,
             );
         }
 
@@ -5604,9 +5773,11 @@ impl RigAssets {
                         || bn.contains("toes")
                         || (tuck_panst && (bn.contains("siri") || bn.contains("waist02")))
                 },
-                0.0024 * char_scale,
-                0.008 * char_scale,
-                0.015 * char_scale,
+                0.0040 * char_scale,
+                0.011 * char_scale,
+                0.022 * char_scale,
+                true,
+                0.22,
             );
         }
     }
@@ -5646,8 +5817,11 @@ impl RigAssets {
         let cell = 0.055 * char_scale;
         let inv_cell = 1.0 / cell;
         let min_clearance = 0.004 * char_scale;
-        let max_tan2 = (0.026 * char_scale) * (0.026 * char_scale);
-        let max_out = 0.045 * char_scale;
+        let full_tan = 0.026 * char_scale;
+        let fade_tan = 0.036 * char_scale;
+        let fade_tan2 = fade_tan * fade_tan;
+        let full_out = 0.045 * char_scale;
+        let fade_out = 0.062 * char_scale;
         let max_inset = 0.050 * char_scale;
         // Only index outer-top points whose Y overlaps the skirt's vertical range (+ margin)!
         let sk_y_min = sk_min.y - cell;
@@ -5763,7 +5937,7 @@ impl RigAssets {
                     continue;
                 }
                 let mut best_nq = Vec3::ZERO;
-                let mut best_out = -f32::INFINITY;
+                let mut best_shift = 0.0f32;
                 for ix in x0..=(x1 as usize) {
                     let x_off = ix * ny;
                     for iy in y0..=(y1 as usize) {
@@ -5773,19 +5947,36 @@ impl RigAssets {
                         for &(q, nq) in &sorted_pts[start..end] {
                             let d = p - q;
                             let out_dist = d.dot(nq);
-                            if out_dist <= -min_clearance || out_dist >= max_out || out_dist <= best_out {
+                            if out_dist <= -min_clearance || out_dist >= fade_out {
                                 continue;
                             }
                             let tan2 = (d - nq * out_dist).length_squared();
-                            if tan2 < max_tan2 {
+                            if tan2 >= fade_tan2 {
+                                continue;
+                            }
+                            // Full tuck inside `[0..full_tan]` x `[0..full_out]`, with smooth C0
+                            // falloff to 0 over `[full..fade]` so animated poses never snap/jitter!
+                            let tan_d = tan2.sqrt();
+                            let tan_fade = if tan_d <= full_tan {
+                                1.0
+                            } else {
+                                ((fade_tan - tan_d) / (fade_tan - full_tan).max(1e-6)).clamp(0.0, 1.0)
+                            };
+                            let out_fade = if out_dist <= full_out {
+                                1.0
+                            } else {
+                                ((fade_out - out_dist) / (fade_out - full_out).max(1e-6)).clamp(0.0, 1.0)
+                            };
+                            let eff_shift = (out_dist + min_clearance) * tan_fade * out_fade;
+                            if eff_shift > best_shift {
+                                best_shift = eff_shift;
                                 best_nq = nq;
-                                best_out = out_dist;
                             }
                         }
                     }
                 }
-                if best_out > -min_clearance && best_out < max_out {
-                    let shift = (best_out + min_clearance).clamp(0.0, max_inset);
+                if best_shift > 1e-5 {
+                    let shift = best_shift.min(max_inset);
                     v.position = (p - best_nq * shift).to_array();
                 }
             }
@@ -8391,6 +8582,36 @@ mod tests {
         assert!(
             body_knee_max_z < sock_knee_max_z,
             "Body knee must stay tucked inside knee-high socks in GSit_00: body_z={body_knee_max_z:.4} sock_z={sock_knee_max_z:.4}"
+        );
+
+        // Verify skirt stays stable (no thigh ping-pong jitter) across animated GSit_00 playback
+        let mut anim_solver = DynamicBoneSolver::default();
+        let mut prev_sk: Option<Vec<Vec3>> = None;
+        let mut max_sk_frame_jump = 0.0f32;
+        for step in 0..30 {
+            let mut p = sit_pose.clone();
+            p.custom_anim_time = step as f32 / 60.0;
+            let subs = rig0.build_render_meshes_with_solver(
+                &card, 0, &[0; 9], true, 0, true, true, &p, &HashMap::new(), 1.0 / 60.0, &mut anim_solver,
+            );
+            if let Some(sk) = subs.iter().find(|s| s.name.starts_with("cloth_1_")) {
+                let pts: Vec<Vec3> = sk.vertices.iter().map(|v| Vec3::from(v.position)).collect();
+                if step >= 5 {
+                    if let Some(ref prev) = prev_sk {
+                        let jump = pts
+                            .iter()
+                            .zip(prev.iter())
+                            .map(|(a, b)| a.distance(*b))
+                            .fold(0.0f32, f32::max);
+                        max_sk_frame_jump = max_sk_frame_jump.max(jump);
+                    }
+                }
+                prev_sk = Some(pts);
+            }
+        }
+        assert!(
+            max_sk_frame_jump < 0.035,
+            "Skirt must not jitter violently during animated GSit_00 playback (max_jump={max_sk_frame_jump:.4}m)"
         );
 
         // 2) Orange reflective swim goggles (`サンプルSP3`, `acs_o_swimgoggles_r1`)

@@ -36,10 +36,154 @@ enum NavTab {
     Settings,
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum BgMode {
+#[derive(PartialEq, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum BgMode {
     Image,
     Static,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ScreenshotTarget {
+    #[default]
+    Folder,
+    Clipboard,
+    Both,
+}
+
+/// Persistent application settings stored in a separate human-readable `config.json` file.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct AppConfig {
+    pub abdata_dir: String,
+    pub python_exe: String,
+    pub bg_mode: BgMode,
+    pub bg_index: usize,
+    pub static_bg_color: [f32; 3],
+    pub left_panel_open: bool,
+    pub right_panel_open: bool,
+    pub show_cloth_state_menu: bool,
+    pub show_camera_presets: bool,
+    pub reset_outfit_on_card_switch: bool,
+    pub advanced_costumes: bool,
+    pub advanced_filters: bool,
+    pub show_card_meta_badges: bool,
+    pub enable_breast_physics: bool,
+    pub enable_hair_physics: bool,
+    pub enable_part_anim: bool,
+    pub config_brow_through_hair: bool,
+    pub config_eyes_through_hair: bool,
+    pub auto_blink: bool,
+    pub animate_pose: bool,
+    pub gaze_mode: usize,
+    pub head_dir_mode: usize,
+    pub pose_idx: usize,
+    pub light_xy: [f32; 2],
+    pub shadow_type: usize,
+    pub shadow_density: f32,
+    pub outline_density: f32,
+    pub outline_thickness: f32,
+    pub rim_strength: f32,
+    pub anim_loop: bool,
+    pub anim_speed: f32,
+    pub pose_browser_columns: usize, // 0 = Auto, 2..=6 = fixed columns
+    pub pose_browser_show_preview_slots: bool,
+    pub screenshot_target: ScreenshotTarget,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            abdata_dir: r"E:\koikatsu\abdata".to_string(),
+            python_exe: "python".to_string(),
+            bg_mode: BgMode::Image,
+            bg_index: 0,
+            static_bg_color: [0.10, 0.12, 0.17],
+            left_panel_open: true,
+            right_panel_open: true,
+            show_cloth_state_menu: true,
+            show_camera_presets: false,
+            reset_outfit_on_card_switch: true,
+            advanced_costumes: false,
+            advanced_filters: false,
+            show_card_meta_badges: false,
+            enable_breast_physics: true,
+            enable_hair_physics: true,
+            enable_part_anim: true,
+            config_brow_through_hair: true,
+            config_eyes_through_hair: true,
+            auto_blink: true,
+            animate_pose: true,
+            gaze_mode: 0,
+            head_dir_mode: 0,
+            pose_idx: 0,
+            light_xy: [0.60, 0.25],
+            shadow_type: 4,
+            shadow_density: 74.0,
+            outline_density: 100.0,
+            outline_thickness: 31.0,
+            rim_strength: 0.55,
+            anim_loop: true,
+            anim_speed: 1.0,
+            pose_browser_columns: 0,
+            pose_browser_show_preview_slots: true,
+            screenshot_target: ScreenshotTarget::Folder,
+        }
+    }
+}
+
+impl AppConfig {
+    pub(crate) fn load(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
+                cfg.shadow_type = cfg.shadow_type.min(6);
+                cfg.shadow_density = cfg.shadow_density.clamp(0.0, 100.0);
+                cfg.outline_density = cfg.outline_density.clamp(0.0, 100.0);
+                cfg.outline_thickness = cfg.outline_thickness.clamp(0.0, 100.0);
+                cfg.rim_strength = cfg.rim_strength.clamp(0.0, 2.0);
+                cfg.anim_speed = cfg.anim_speed.clamp(0.1, 2.5);
+                cfg.gaze_mode = cfg.gaze_mode.min(3);
+                cfg.head_dir_mode = cfg.head_dir_mode.min(3);
+                cfg.pose_idx = cfg.pose_idx.min(4);
+                if cfg.pose_browser_columns != 0 {
+                    cfg.pose_browser_columns = cfg.pose_browser_columns.clamp(2, 6);
+                }
+                Some(cfg)
+            }
+            Err(e) => {
+                crate::logger::warn("config", format!("failed to parse {}: {e}", path.display()));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).or_else(|_| {
+            // Windows rename fallback if destination is briefly locked
+            std::fs::write(path, json.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))
+        })?;
+        let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    }
+}
+
+/// Extensible thumbnail cache for the expanded Pose Browser window.
+/// Ready to bind pre-rendered or on-demand pose preview textures (`"clip:<bundle>::<clip>"` / `"dat:<path>"`).
+#[derive(Default)]
+struct PosePreviewStore {
+    textures: HashMap<String, egui::TextureHandle>,
+}
+
+impl PosePreviewStore {
+    fn get(&self, key: &str) -> Option<egui::TextureId> {
+        self.textures.get(key).map(|h| h.id())
+    }
 }
 
 struct CardTagEditorState {
@@ -348,11 +492,15 @@ pub struct KoiRustsuApp {
     backend_status: String,
     mesh_dirty: bool,
 
-    // Paths
+    // Paths & Config persistence
     abdata_dir: PathBuf,
     python_exe: String,
     script_path: PathBuf,
     cache_dir: PathBuf,
+    config_path: PathBuf,
+    last_saved_config: AppConfig,
+    config_dirty_since: Option<f32>,
+    config_status_msg: String,
 
     // Card & costume browsers + SQLite index
     card_db: Option<Arc<CardDatabase>>,
@@ -454,6 +602,22 @@ pub struct KoiRustsuApp {
     active_studio_pose: Option<Arc<StudioPose>>,
     active_pose_path: Option<String>,
     pending_anim_seek_norm: Option<((String, String), f32)>,
+    pose_browser_open: bool,
+    pose_browser_columns: usize, // 0 = Auto, 2..=6
+    pose_browser_show_preview_slots: bool,
+    pose_browser_folder: String, // "" = All folders for .dat poses
+    pose_previews: PosePreviewStore,
+
+    // Viewport screenshot & video recording
+    captures_dir: PathBuf,
+    screenshot_target: ScreenshotTarget,
+    pending_screenshot: bool,
+    pending_start_rec: bool,
+    video_recorder: Option<crate::capture::VideoRecorder>,
+    rec_fps: u32,
+    rec_last_frame_t: f32,
+    bg_rgba_cache: Option<(PathBuf, u32, u32, Vec<u8>)>,
+    capture_toast: Option<(String, bool, f32)>,
 }
 
 fn feather_icon<'a>(src: egui::ImageSource<'a>, size: f32, tint: Color32) -> egui::Image<'a> {
@@ -472,17 +636,24 @@ impl KoiRustsuApp {
             .as_ref()
             .expect("wgpu render state required");
         let (script_path, cache_dir) = find_project_paths();
-        let logs_dir = cache_dir
+        let app_root = cache_dir
             .parent()
-            .map(|p| p.join("logs"))
-            .unwrap_or_else(|| PathBuf::from("logs"));
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let logs_dir = app_root.join("logs");
         let log_file = crate::logger::init(&logs_dir);
-        let default_abdata = PathBuf::from(r"E:\koikatsu\abdata");
+        let config_path = app_root.join("config.json");
+        let loaded_cfg = AppConfig::load(&config_path);
+        let cfg_existed = loaded_cfg.is_some();
+        let cfg = loaded_cfg.unwrap_or_default();
+        let default_abdata = PathBuf::from(&cfg.abdata_dir);
         crate::logger::info(
             "app",
             format!(
-                "start log={} abdata={} (exists={})",
+                "start log={} config={} (loaded={}) abdata={} (exists={})",
                 log_file.display(),
+                config_path.display(),
+                cfg_existed,
                 default_abdata.display(),
                 default_abdata.exists()
             ),
@@ -617,7 +788,11 @@ impl KoiRustsuApp {
             fallback_card
         };
 
-        let python_exe = "python".to_string();
+        let python_exe = if cfg.python_exe.trim().is_empty() {
+            "python".to_string()
+        } else {
+            cfg.python_exe.clone()
+        };
         let backend = BackendWorker::spawn(
             python_exe.clone(),
             script_path.clone(),
@@ -629,6 +804,14 @@ impl KoiRustsuApp {
         let init_pushup_top = card.pushup.top.get(&init_coord).map(|c| c.enabled).unwrap_or(false)
             && !card.pushup.bra.get(&init_coord).map(|c| c.enabled).unwrap_or(false);
         let init_me_tex = card.ensure_me_textures_cached(&cache_dir);
+        let init_bg_mode = if bg_paths.is_empty() { BgMode::Static } else { cfg.bg_mode };
+        let init_bg_index = if bg_paths.is_empty() {
+            0
+        } else {
+            cfg.bg_index.min(bg_paths.len() - 1)
+        };
+        let mut card_browser = BrowserState::new(card_folders);
+        card_browser.show_card_meta_badges = cfg.show_card_meta_badges;
         let mut app = Self {
             renderer,
             camera: CameraState {
@@ -642,12 +825,12 @@ impl KoiRustsuApp {
             active_cam_preset: Some(1),
             coord_idx: init_coord,
             loaded_coord_idx: init_coord,
-            reset_outfit_on_card_switch: true,
+            reset_outfit_on_card_switch: cfg.reset_outfit_on_card_switch,
             shoes_type: card.status.shoes_type,
             eyebrow_ptn: card.status.eyebrow_ptn,
             eyes_ptn: card.status.eyes_ptn,
             eye_open: card.status.eyes_open_max.clamp(0.0, 1.0),
-            auto_blink: card.status.eyes_blink,
+            auto_blink: if cfg_existed { cfg.auto_blink } else { card.status.eyes_blink },
             mouth_ptn: card.status.mouth_ptn,
             mouth_open: card.status.mouth_open_max,
             me_tex_paths: init_me_tex.clone(),
@@ -666,54 +849,58 @@ impl KoiRustsuApp {
             python_exe,
             script_path,
             cache_dir,
+            config_path: config_path.clone(),
+            last_saved_config: cfg.clone(),
+            config_dirty_since: None,
+            config_status_msg: String::new(),
             card_db,
-            card_browser: BrowserState::new(card_folders),
+            card_browser,
             costume_browser: BrowserState::new(coord_folders),
             all_known_tags,
             tag_editor: None,
             quick_tag_input: String::new(),
-            advanced_costumes: false,
-            advanced_filters: false,
+            advanced_costumes: cfg.advanced_costumes,
+            advanced_filters: cfg.advanced_filters,
             advanced_costume_modal: None,
             copy_clothes_modal: None,
             copy_accessories_modal: None,
             item_catalog: None,
             active_costume_path: None,
-            bg_mode: if bg_paths.is_empty() { BgMode::Static } else { BgMode::Image },
+            bg_mode: init_bg_mode,
             bg_paths,
-            bg_index: 0,
+            bg_index: init_bg_index,
             bg_tex_cache: HashMap::new(),
-            static_bg_color: [0.10, 0.12, 0.17],
+            static_bg_color: cfg.static_bg_color,
             active_tab: NavTab::Cards,
-            left_panel_open: true,
-            right_panel_open: true,
+            left_panel_open: cfg.left_panel_open,
+            right_panel_open: cfg.right_panel_open,
             clothes_state: [0; 9],
             body_visible: true,
-            show_cloth_state_menu: true,
-            show_camera_presets: false,
+            show_cloth_state_menu: cfg.show_cloth_state_menu,
+            show_camera_presets: cfg.show_camera_presets,
             show_acc_main: true,
             show_acc_sub: true,
-            gaze_mode: 0,
-            head_dir_mode: 0,
-            pose_idx: 0,
-            animate_pose: true,
-            enable_breast_physics: true,
-            enable_hair_physics: true,
-            enable_part_anim: true,
-            config_brow_through_hair: true,
-            config_eyes_through_hair: true,
+            gaze_mode: cfg.gaze_mode,
+            head_dir_mode: cfg.head_dir_mode,
+            pose_idx: cfg.pose_idx,
+            animate_pose: cfg.animate_pose,
+            enable_breast_physics: cfg.enable_breast_physics,
+            enable_hair_physics: cfg.enable_hair_physics,
+            enable_part_anim: cfg.enable_part_anim,
+            config_brow_through_hair: cfg.config_brow_through_hair,
+            config_eyes_through_hair: cfg.config_eyes_through_hair,
             pushup_ui_is_top: init_pushup_top,
             eyeline_up_options: Vec::new(),
             eyeline_down_options: Vec::new(),
             eyeline_catalog_loaded: false,
             uncensor_override: None,
             available_uncensors: Vec::new(),
-            light_xy: [0.60, 0.25],
-            shadow_type: 4,
-            shadow_density: 74.0,
-            outline_density: 100.0,
-            outline_thickness: 31.0,
-            rim_strength: 0.55,
+            light_xy: cfg.light_xy,
+            shadow_type: cfg.shadow_type,
+            shadow_density: cfg.shadow_density,
+            outline_density: cfg.outline_density,
+            outline_thickness: cfg.outline_thickness,
+            rim_strength: cfg.rim_strength,
             start_time: std::time::Instant::now(),
             last_frame_t: 0.0,
             db_solver: DynamicBoneSolver::default(),
@@ -737,15 +924,36 @@ impl KoiRustsuApp {
             active_anim: None,
             active_anim_key: None,
             anim_playing: true,
-            anim_loop: true,
-            anim_speed: 1.0,
+            anim_loop: cfg.anim_loop,
+            anim_speed: cfg.anim_speed,
             anim_time: 0.0,
             last_anim_step_t: 0.0,
             anim_loading_status: String::new(),
             active_studio_pose: None,
             active_pose_path: None,
             pending_anim_seek_norm: None,
+            pose_browser_open: false,
+            pose_browser_columns: cfg.pose_browser_columns,
+            pose_browser_show_preview_slots: cfg.pose_browser_show_preview_slots,
+            pose_browser_folder: String::new(),
+            pose_previews: PosePreviewStore::default(),
+            captures_dir: crate::capture::captures_dir(&app_root.join("cache")),
+            screenshot_target: cfg.screenshot_target,
+            pending_screenshot: false,
+            pending_start_rec: false,
+            video_recorder: None,
+            rec_fps: 30,
+            rec_last_frame_t: -1.0,
+            bg_rgba_cache: None,
+            capture_toast: None,
         };
+
+        // Ensure config.json exists on first launch so users can inspect/edit it immediately.
+        let initial_snap = app.capture_config();
+        app.last_saved_config = initial_snap.clone();
+        if !cfg_existed {
+            let _ = initial_snap.save_atomic(&app.config_path);
+        }
 
         app.scan_browser(CatalogKind::Cards);
         app.scan_browser(CatalogKind::Coordinates);
@@ -755,6 +963,323 @@ impl KoiRustsuApp {
             app.backend.send_list_animations(app.request_seq);
         }
         app
+    }
+
+    fn capture_config(&self) -> AppConfig {
+        AppConfig {
+            abdata_dir: self.abdata_dir.to_string_lossy().into_owned(),
+            python_exe: self.python_exe.clone(),
+            bg_mode: self.bg_mode,
+            bg_index: self.bg_index,
+            static_bg_color: self.static_bg_color,
+            left_panel_open: self.left_panel_open,
+            right_panel_open: self.right_panel_open,
+            show_cloth_state_menu: self.show_cloth_state_menu,
+            show_camera_presets: self.show_camera_presets,
+            reset_outfit_on_card_switch: self.reset_outfit_on_card_switch,
+            advanced_costumes: self.advanced_costumes,
+            advanced_filters: self.advanced_filters,
+            show_card_meta_badges: self.card_browser.show_card_meta_badges,
+            enable_breast_physics: self.enable_breast_physics,
+            enable_hair_physics: self.enable_hair_physics,
+            enable_part_anim: self.enable_part_anim,
+            config_brow_through_hair: self.config_brow_through_hair,
+            config_eyes_through_hair: self.config_eyes_through_hair,
+            auto_blink: self.auto_blink,
+            animate_pose: self.animate_pose,
+            gaze_mode: self.gaze_mode,
+            head_dir_mode: self.head_dir_mode,
+            pose_idx: self.pose_idx,
+            light_xy: self.light_xy,
+            shadow_type: self.shadow_type,
+            shadow_density: self.shadow_density,
+            outline_density: self.outline_density,
+            outline_thickness: self.outline_thickness,
+            rim_strength: self.rim_strength,
+            anim_loop: self.anim_loop,
+            anim_speed: self.anim_speed,
+            pose_browser_columns: self.pose_browser_columns,
+            pose_browser_show_preview_slots: self.pose_browser_show_preview_slots,
+            screenshot_target: self.screenshot_target,
+        }
+    }
+
+    fn apply_config_defaults(&mut self) {
+        let cfg = AppConfig::default();
+        self.abdata_dir = PathBuf::from(&cfg.abdata_dir);
+        self.python_exe = cfg.python_exe.clone();
+        self.bg_mode = if self.bg_paths.is_empty() { BgMode::Static } else { cfg.bg_mode };
+        self.bg_index = 0;
+        self.static_bg_color = cfg.static_bg_color;
+        self.left_panel_open = cfg.left_panel_open;
+        self.right_panel_open = cfg.right_panel_open;
+        self.show_cloth_state_menu = cfg.show_cloth_state_menu;
+        self.show_camera_presets = cfg.show_camera_presets;
+        self.reset_outfit_on_card_switch = cfg.reset_outfit_on_card_switch;
+        self.advanced_costumes = cfg.advanced_costumes;
+        self.advanced_filters = cfg.advanced_filters;
+        self.card_browser.show_card_meta_badges = cfg.show_card_meta_badges;
+        self.enable_breast_physics = cfg.enable_breast_physics;
+        self.enable_hair_physics = cfg.enable_hair_physics;
+        self.enable_part_anim = cfg.enable_part_anim;
+        self.config_brow_through_hair = cfg.config_brow_through_hair;
+        self.config_eyes_through_hair = cfg.config_eyes_through_hair;
+        self.auto_blink = cfg.auto_blink;
+        self.animate_pose = cfg.animate_pose;
+        self.gaze_mode = cfg.gaze_mode;
+        self.head_dir_mode = cfg.head_dir_mode;
+        self.pose_idx = cfg.pose_idx;
+        self.light_xy = cfg.light_xy;
+        self.shadow_type = cfg.shadow_type;
+        self.shadow_density = cfg.shadow_density;
+        self.outline_density = cfg.outline_density;
+        self.outline_thickness = cfg.outline_thickness;
+        self.rim_strength = cfg.rim_strength;
+        self.anim_loop = cfg.anim_loop;
+        self.anim_speed = cfg.anim_speed;
+        self.pose_browser_columns = cfg.pose_browser_columns;
+        self.pose_browser_show_preview_slots = cfg.pose_browser_show_preview_slots;
+        self.screenshot_target = cfg.screenshot_target;
+        self.mesh_dirty = true;
+        self.save_config_now();
+    }
+
+    fn save_config_now(&mut self) {
+        let cur = self.capture_config();
+        match cur.save_atomic(&self.config_path) {
+            Ok(()) => {
+                self.last_saved_config = cur;
+                self.config_dirty_since = None;
+                self.config_status_msg = "Saved".to_string();
+            }
+            Err(e) => {
+                crate::logger::warn("config", format!("save failed: {e}"));
+                self.config_status_msg = format!("Save error: {e}");
+            }
+        }
+    }
+
+    fn toggle_recording(&mut self, t: f32) {
+        if let Some(rec) = self.video_recorder.take() {
+            self.pending_start_rec = false;
+            match rec.finish() {
+                Ok(summary) => {
+                    let fname = summary
+                        .path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| summary.path.display().to_string());
+                    crate::logger::info(
+                        "capture",
+                        format!(
+                            "saved video {} ({} frames, dropped {}, {:.1}s, {})",
+                            summary.path.display(),
+                            summary.frames,
+                            summary.dropped,
+                            summary.elapsed_secs,
+                            summary.backend_label
+                        ),
+                    );
+                    self.capture_toast = Some((
+                        format!("Saved {fname} ({}f, {:.1}s)", summary.frames, summary.elapsed_secs),
+                        false,
+                        t + 5.0,
+                    ));
+                }
+                Err(e) => {
+                    crate::logger::error("capture", format!("video finalize failed: {e}"));
+                    self.capture_toast = Some((format!("Record error: {e}"), true, t + 6.0));
+                }
+            }
+        } else if self.pending_start_rec {
+            self.pending_start_rec = false;
+        } else {
+            self.pending_start_rec = true;
+            self.rec_last_frame_t = -1.0;
+        }
+    }
+
+    fn open_captures_folder(&self) {
+        let _ = std::fs::create_dir_all(&self.captures_dir);
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer")
+                .arg(&self.captures_dir)
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&self.captures_dir)
+                .spawn();
+        }
+    }
+
+    fn capture_viewport_frame(&mut self, w: u32, h: u32, t: f32) {
+        let want_shot = self.pending_screenshot;
+        let want_start_rec = self.pending_start_rec;
+        let want_rec_frame = self.video_recorder.as_ref().is_some_and(|rec| {
+            self.rec_last_frame_t < 0.0 || (t - self.rec_last_frame_t) >= (1.0 / rec.fps() as f32) - 0.002
+        });
+        if !want_shot && !want_start_rec && !want_rec_frame {
+            return;
+        }
+        self.pending_screenshot = false;
+        self.pending_start_rec = false;
+
+        let (rw, rh, mut rgba) = match self.renderer.read_target_rgba8() {
+            Ok(v) => v,
+            Err(e) => {
+                crate::logger::error("capture", format!("GPU readback failed: {e}"));
+                self.capture_toast = Some((format!("Capture error: {e}"), true, t + 5.0));
+                return;
+            }
+        };
+
+        // Composite active background (image cover-crop or static RGB) behind the 3D render
+        let mut bg_ready = false;
+        if self.bg_mode == BgMode::Image {
+            if let Some(bg_path) = self.bg_paths.get(self.bg_index).cloned() {
+                let cache_hit = self
+                    .bg_rgba_cache
+                    .as_ref()
+                    .is_some_and(|(p, cw, ch, _)| p == &bg_path && *cw == rw && *ch == rh);
+                if !cache_hit {
+                    match crate::capture::prepare_cover_bg_rgba(&bg_path, rw, rh) {
+                        Ok(buf) => {
+                            self.bg_rgba_cache = Some((bg_path, rw, rh, buf));
+                            bg_ready = true;
+                        }
+                        Err(e) => {
+                            crate::logger::warn("capture", format!("bg composite skipped: {e}"));
+                        }
+                    }
+                } else {
+                    bg_ready = true;
+                }
+            }
+        }
+        let bg_slice = if bg_ready {
+            self.bg_rgba_cache.as_ref().map(|(_, _, _, buf)| buf.as_slice())
+        } else {
+            None
+        };
+        crate::capture::composite_premul_srgb_over_bg(&mut rgba, bg_slice, self.static_bg_color);
+
+        if want_shot {
+            let save_file = matches!(self.screenshot_target, ScreenshotTarget::Folder | ScreenshotTarget::Both);
+            let copy_clip = matches!(self.screenshot_target, ScreenshotTarget::Clipboard | ScreenshotTarget::Both);
+            let mut saved_fname: Option<String> = None;
+            let mut errs: Vec<String> = Vec::new();
+
+            if save_file {
+                let out_path = crate::capture::make_capture_path(&self.captures_dir, "shot", "png");
+                match crate::capture::save_rgba_png(&out_path, rw, rh, &rgba) {
+                    Ok(()) => {
+                        let fname = out_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| out_path.display().to_string());
+                        crate::logger::info(
+                            "capture",
+                            format!("saved screenshot {} ({rw}x{rh})", out_path.display()),
+                        );
+                        saved_fname = Some(fname);
+                    }
+                    Err(e) => {
+                        crate::logger::error("capture", format!("screenshot save failed: {e}"));
+                        errs.push(e);
+                    }
+                }
+            }
+            let mut copied_ok = false;
+            if copy_clip {
+                match crate::capture::copy_rgba_to_clipboard(rw, rh, &rgba) {
+                    Ok(()) => {
+                        crate::logger::info("capture", format!("copied screenshot to clipboard ({rw}x{rh})"));
+                        copied_ok = true;
+                    }
+                    Err(e) => {
+                        crate::logger::error("capture", format!("clipboard copy failed: {e}"));
+                        errs.push(e);
+                    }
+                }
+            }
+            if !errs.is_empty() {
+                self.capture_toast = Some((format!("Shot error: {}", errs.join("; ")), true, t + 5.0));
+            } else {
+                let msg = match (saved_fname, copied_ok) {
+                    (Some(f), true) => format!("Saved {f} & copied"),
+                    (Some(f), false) => format!("Saved {f}"),
+                    (None, true) => "Copied screenshot to clipboard".to_string(),
+                    (None, false) => "Screenshot captured".to_string(),
+                };
+                self.capture_toast = Some((msg, false, t + 4.5));
+            }
+        }
+
+        if want_start_rec {
+            let out_path = crate::capture::make_capture_path(&self.captures_dir, "rec", "mp4");
+            match crate::capture::VideoRecorder::start(
+                out_path.clone(),
+                rw.max(w),
+                rh.max(h),
+                self.rec_fps,
+                false,
+            ) {
+                Ok(mut rec) => {
+                    if let Err(e) = rec.push_frame(rw, rh, rgba) {
+                        crate::logger::error("capture", format!("first frame failed: {e}"));
+                        let _ = rec.finish();
+                        self.capture_toast = Some((format!("Record error: {e}"), true, t + 5.0));
+                    } else {
+                        crate::logger::info(
+                            "capture",
+                            format!("recording started -> {} ({rw}x{rh} @ {}fps)", out_path.display(), self.rec_fps),
+                        );
+                        self.rec_last_frame_t = t;
+                        self.video_recorder = Some(rec);
+                    }
+                }
+                Err(e) => {
+                    crate::logger::error("capture", format!("recording start failed: {e}"));
+                    self.capture_toast = Some((format!("Record error: {e}"), true, t + 5.0));
+                }
+            }
+        } else if want_rec_frame {
+            if let Some(rec) = &mut self.video_recorder {
+                if let Err(e) = rec.push_frame(rw, rh, rgba) {
+                    crate::logger::error("capture", format!("video frame write failed: {e}"));
+                    if let Some(r) = self.video_recorder.take() {
+                        let _ = r.finish();
+                    }
+                    self.capture_toast = Some((format!("Record stopped: {e}"), true, t + 6.0));
+                } else {
+                    self.rec_last_frame_t = t;
+                }
+            }
+        }
+    }
+
+    fn sync_config_autosave(&mut self, now_t: f32) {
+        let cur = self.capture_config();
+        if cur != self.last_saved_config {
+            let since = *self.config_dirty_since.get_or_insert(now_t);
+            if now_t - since >= 0.40 {
+                match cur.save_atomic(&self.config_path) {
+                    Ok(()) => {
+                        self.last_saved_config = cur;
+                        self.config_dirty_since = None;
+                    }
+                    Err(e) => {
+                        crate::logger::warn("config", format!("autosave failed: {e}"));
+                        self.config_dirty_since = Some(now_t + 5.0);
+                    }
+                }
+            }
+        } else {
+            self.config_dirty_since = None;
+        }
     }
 
     fn apply_modern_theme(ctx: &egui::Context) {
@@ -4485,6 +5010,58 @@ impl KoiRustsuApp {
             }
             self.mesh_dirty = true;
         }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("Screenshot & Recording").strong().size(13.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Screenshot target:").size(11.5));
+            for (target, label) in [
+                (ScreenshotTarget::Folder, "Folder"),
+                (ScreenshotTarget::Clipboard, "Clipboard"),
+                (ScreenshotTarget::Both, "Both"),
+            ] {
+                let active = self.screenshot_target == target;
+                let btn = egui::Button::new(RichText::new(label).size(11.5).color(if active {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(175, 185, 210)
+                }))
+                .fill(if active {
+                    Color32::from_rgb(210, 74, 134)
+                } else {
+                    Color32::from_rgb(32, 37, 52)
+                });
+                if ui.add(btn).clicked() {
+                    self.screenshot_target = target;
+                }
+            }
+        });
+        if ui.small_button("Open Captures Folder").clicked() {
+            self.open_captures_folder();
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("Config File (Auto-Saved)").strong().size(13.0));
+        ui.label(
+            RichText::new(self.config_path.to_string_lossy())
+                .size(10.5)
+                .color(Color32::from_rgb(145, 160, 185)),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Save Now").clicked() {
+                self.save_config_now();
+            }
+            if ui.button("Reset Defaults").clicked() {
+                self.apply_config_defaults();
+            }
+        });
+        if !self.config_status_msg.is_empty() {
+            ui.label(
+                RichText::new(&self.config_status_msg)
+                    .size(10.5)
+                    .color(Color32::from_rgb(120, 215, 160)),
+            );
+        }
     }
 
     fn draw_right_panel(&mut self, ctx: &egui::Context) {
@@ -4661,7 +5238,34 @@ impl KoiRustsuApp {
                                 }
                             }
                         });
-                    ui.checkbox(&mut self.animate_pose, "Animate Pose");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.animate_pose, "Animate Pose");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Pose Browser")
+                                    .size(11.0)
+                                    .color(if self.pose_browser_open {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(255, 165, 205)
+                                    }),
+                            )
+                            .fill(if self.pose_browser_open {
+                                Color32::from_rgb(215, 72, 138)
+                            } else {
+                                Color32::from_rgb(42, 30, 48)
+                            })
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(215, 72, 138)))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui
+                                .add(btn)
+                                .on_hover_text("Open floating multi-column pose & animation picker")
+                                .clicked()
+                            {
+                                self.pose_browser_open = !self.pose_browser_open;
+                            }
+                        });
+                    });
 
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new(
@@ -4672,13 +5276,16 @@ impl KoiRustsuApp {
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            if ui.small_button("Expanded...").on_hover_text("Open floating multi-column pose window").clicked() {
+                                self.pose_browser_open = true;
+                            }
                             if ui.small_button("Refresh").clicked() && self.abdata_dir.exists() {
                                 self.anim_catalog_requested = true;
                                 self.request_seq += 1;
                                 self.backend.send_list_animations(self.request_seq);
                                 self.anim_loading_status = "Scanning abdata/UserData...".into();
                             }
-                            if ui.small_button("Clear Clip/Pose").clicked() {
+                            if ui.small_button("Clear").on_hover_text("Clear active clip / .dat pose").clicked() {
                                 self.active_anim = None;
                                 self.active_anim_key = None;
                                 self.active_studio_pose = None;
@@ -5109,6 +5716,7 @@ impl KoiRustsuApp {
                     self.rim_strength,
                     t,
                 );
+                self.capture_viewport_frame(w, h, t);
 
                 ui.painter().image(
                     tex_id,
@@ -5116,6 +5724,139 @@ impl KoiRustsuApp {
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
+
+                // Bottom-center floating Capture Pill (Shot + Rec) — drawn after GPU readback so it never appears in captures
+                {
+                    let is_recording = self.video_recorder.is_some() || self.pending_start_rec;
+                    let rec_label = if let Some(rec) = &self.video_recorder {
+                        let secs = rec.elapsed_secs() as u64;
+                        format!("■ {:02}:{:02} ({}f)", secs / 60, secs % 60, rec.frame_count())
+                    } else if self.pending_start_rec {
+                        "■ ...".to_string()
+                    } else {
+                        "● Rec".to_string()
+                    };
+                    let rec_bg = if is_recording {
+                        Color32::from_rgb(192, 40, 60)
+                    } else {
+                        Color32::from_rgb(38, 30, 46)
+                    };
+                    let rec_fg = if is_recording {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(245, 130, 148)
+                    };
+                    let shot_tip = match self.screenshot_target {
+                        ScreenshotTarget::Folder => "Save viewport screenshot to captures/ (F12)",
+                        ScreenshotTarget::Clipboard => "Copy viewport screenshot to clipboard (F12)",
+                        ScreenshotTarget::Both => "Save screenshot to captures/ and copy to clipboard (F12)",
+                    };
+                    let mut hit_shot = false;
+                    let mut hit_rec = false;
+                    egui::Area::new(egui::Id::new("viewport_capture_bar"))
+                        .pivot(egui::Align2::CENTER_BOTTOM)
+                        .fixed_pos(egui::pos2(rect.center().x, rect.bottom() - 12.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(16, 20, 30, 215))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if is_recording {
+                                        Color32::from_rgb(235, 86, 108)
+                                    } else {
+                                        Color32::from_rgb(56, 70, 102)
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if ui
+                                            .add(
+                                                egui::Button::image_and_text(
+                                                    feather_icon(
+                                                        egui::include_image!("../assets/icons/camera.svg"),
+                                                        13.5,
+                                                        Color32::from_rgb(220, 230, 248),
+                                                    ),
+                                                    RichText::new("Shot").size(12.0).color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(30, 40, 62)),
+                                            )
+                                            .on_hover_text(shot_tip)
+                                            .clicked()
+                                        {
+                                            hit_shot = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(&rec_label).size(12.0).color(rec_fg),
+                                                )
+                                                .fill(rec_bg),
+                                            )
+                                            .on_hover_text(if is_recording {
+                                                "Stop recording and save MP4 (F11)"
+                                            } else {
+                                                "Record viewport video (MP4 @ 30 FPS) to captures/ (F11)"
+                                            })
+                                            .clicked()
+                                        {
+                                            hit_rec = true;
+                                        }
+                                    });
+                                });
+                        });
+                    if hit_shot {
+                        self.pending_screenshot = true;
+                        ctx.request_repaint();
+                    }
+                    if hit_rec {
+                        self.toggle_recording(t);
+                        ctx.request_repaint();
+                    }
+                }
+                if let Some((msg, is_err, exp_t)) = self.capture_toast.clone() {
+                    if t >= exp_t {
+                        self.capture_toast = None;
+                    } else {
+                        let mut open_dir = false;
+                        egui::Area::new(egui::Id::new("capture_toast_pill"))
+                            .fixed_pos(egui::pos2(rect.left() + 12.0, (rect.bottom() - 42.0).max(rect.top() + 48.0)))
+                            .show(ctx, |ui| {
+                                egui::Frame::NONE
+                                    .fill(if is_err {
+                                        Color32::from_rgba_unmultiplied(125, 32, 44, 232)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(18, 26, 38, 228)
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if is_err {
+                                            Color32::from_rgb(240, 96, 112)
+                                        } else {
+                                            Color32::from_rgb(76, 175, 140)
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&msg).size(11.5).color(Color32::WHITE));
+                                            if !is_err && msg.starts_with("Saved ") && !msg.starts_with("Saved Camera") {
+                                                if ui.small_button("Open Folder").clicked() {
+                                                    open_dir = true;
+                                                }
+                                            }
+                                        });
+                                    });
+                            });
+                        if open_dir {
+                            self.open_captures_folder();
+                        }
+                    }
+                }
 
                 if self.is_loading_assets {
                     egui::Area::new(egui::Id::new("loading_spinner_overlay"))
@@ -5348,84 +6089,91 @@ impl KoiRustsuApp {
                         });
                 }
 
-                // Floating Camera Presets 1..5 + Save (hidden by default; toggle in Settings)
+                // Floating Camera Presets 1..5 with per-camera Save icon (hidden by default; toggle in Settings)
                 if self.show_camera_presets {
-                let cam_area_pos = egui::pos2(rect.right() - 128.0, rect.bottom() - 228.0);
-                egui::Area::new(egui::Id::new("camera_presets_overlay"))
-                    .fixed_pos(cam_area_pos)
-                    .show(ctx, |ui| {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(16, 20, 30, 210))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 70, 102)))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.set_width(102.0);
-                                for i in 0..5 {
-                                    let active = self.active_cam_preset == Some(i);
-                                    let btn = egui::Button::image_and_text(
-                                        feather_icon(
-                                            egui::include_image!("../assets/icons/camera.svg"),
-                                            12.5,
-                                            Color32::WHITE,
-                                        ),
-                                        RichText::new(format!("Camera {}", i + 1))
-                                            .size(12.0)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .min_size(Vec2::new(100.0, 26.0))
-                                    .fill(if active {
-                                        Color32::from_rgb(45, 130, 215)
-                                    } else {
-                                        Color32::from_rgb(30, 54, 96)
-                                    });
-                                    if ui.add(btn).clicked() {
-                                        let p = &self.camera_presets[i];
-                                        let hr = self.char_height_ratio;
-                                        self.camera.target = Vec3::new(p.target.x, p.target.y * hr, p.target.z * hr);
-                                        self.camera.yaw = p.yaw;
-                                        self.camera.pitch = p.pitch;
-                                        self.camera.distance = (p.distance * hr).clamp(0.06, 8.0);
-                                        self.camera.fov_deg = p.fov_deg;
-                                        self.active_cam_preset = Some(i);
-                                        if self.head_dir_mode == 1 || self.gaze_mode == 0 {
-                                            self.mesh_dirty = true;
-                                        }
-                                    }
-                                }
-                                ui.add_space(2.0);
-                                if ui
-                                    .add(
-                                        egui::Button::image_and_text(
-                                            feather_icon(
+                    let cam_area_pos = egui::pos2(rect.right() - 154.0, rect.bottom() - 182.0);
+                    egui::Area::new(egui::Id::new("camera_presets_overlay"))
+                        .fixed_pos(cam_area_pos)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(16, 20, 30, 210))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 70, 102)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(128.0);
+                                    for i in 0..5 {
+                                        let active = self.active_cam_preset == Some(i);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let btn = egui::Button::image_and_text(
+                                                feather_icon(
+                                                    egui::include_image!("../assets/icons/camera.svg"),
+                                                    12.5,
+                                                    Color32::WHITE,
+                                                ),
+                                                RichText::new(format!("Camera {}", i + 1))
+                                                    .size(12.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .min_size(Vec2::new(96.0, 26.0))
+                                            .fill(if active {
+                                                Color32::from_rgb(45, 130, 215)
+                                            } else {
+                                                Color32::from_rgb(30, 54, 96)
+                                            });
+                                            if ui
+                                                .add(btn)
+                                                .on_hover_text(format!("Load Camera {}", i + 1))
+                                                .clicked()
+                                            {
+                                                let p = &self.camera_presets[i];
+                                                let hr = self.char_height_ratio;
+                                                self.camera.target = Vec3::new(p.target.x, p.target.y * hr, p.target.z * hr);
+                                                self.camera.yaw = p.yaw;
+                                                self.camera.pitch = p.pitch;
+                                                self.camera.distance = (p.distance * hr).clamp(0.06, 8.0);
+                                                self.camera.fov_deg = p.fov_deg;
+                                                self.active_cam_preset = Some(i);
+                                                if self.head_dir_mode == 1 || self.gaze_mode == 0 {
+                                                    self.mesh_dirty = true;
+                                                }
+                                            }
+                                            let save_btn = egui::Button::image(feather_icon(
                                                 egui::include_image!("../assets/icons/save.svg"),
-                                                12.0,
-                                                Color32::WHITE,
-                                            ),
-                                            RichText::new("Save Camera").size(11.5),
-                                        )
-                                        .min_size(Vec2::new(100.0, 24.0))
-                                        .fill(Color32::from_rgb(48, 56, 78)),
-                                    )
-                                    .clicked()
-                                {
-                                    let slot = self.active_cam_preset.unwrap_or(0);
-                                    let scale = self.char_height_ratio.max(0.1);
-                                    self.camera_presets[slot] = CameraState {
-                                        target: Vec3::new(
-                                            self.camera.target.x,
-                                            self.camera.target.y / scale,
-                                            self.camera.target.z / scale,
-                                        ),
-                                        yaw: self.camera.yaw,
-                                        pitch: self.camera.pitch,
-                                        distance: self.camera.distance / scale,
-                                        fov_deg: self.camera.fov_deg,
-                                    };
-                                    self.active_cam_preset = Some(slot);
-                                }
-                            });
-                    });
+                                                12.5,
+                                                Color32::from_rgb(215, 225, 245),
+                                            ))
+                                            .min_size(Vec2::new(26.0, 26.0))
+                                            .fill(Color32::from_rgb(44, 52, 74));
+                                            if ui
+                                                .add(save_btn)
+                                                .on_hover_text(format!("Save current view to Camera {}", i + 1))
+                                                .clicked()
+                                            {
+                                                let scale = self.char_height_ratio.max(0.1);
+                                                self.camera_presets[i] = CameraState {
+                                                    target: Vec3::new(
+                                                        self.camera.target.x,
+                                                        self.camera.target.y / scale,
+                                                        self.camera.target.z / scale,
+                                                    ),
+                                                    yaw: self.camera.yaw,
+                                                    pitch: self.camera.pitch,
+                                                    distance: self.camera.distance / scale,
+                                                    fov_deg: self.camera.fov_deg,
+                                                };
+                                                self.active_cam_preset = Some(i);
+                                                self.capture_toast = Some((
+                                                    format!("Saved Camera {}", i + 1),
+                                                    false,
+                                                    t + 2.5,
+                                                ));
+                                            }
+                                        });
+                                    }
+                                });
+                        });
                 }
             });
     }
@@ -5541,6 +6289,476 @@ impl KoiRustsuApp {
             });
         self.console_open = open;
     }
+
+    fn draw_pose_browser_window(&mut self, ctx: &egui::Context) {
+        if !self.pose_browser_open {
+            return;
+        }
+        let mut open = self.pose_browser_open;
+        let mut picked_clip: Option<(String, String)> = None;
+        let mut picked_pose: Option<PathBuf> = None;
+        let mut trigger_refresh = false;
+        let mut trigger_clear = false;
+        let mut trigger_load_dat = false;
+
+        egui::Window::new("Pose & Animation Browser")
+            .id(egui::Id::new("pose_browser_floating_win"))
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size(Vec2::new(780.0, 560.0))
+            .min_size(Vec2::new(460.0, 320.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Color32::from_rgba_unmultiplied(18, 22, 32, 248))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(56, 66, 92)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                // Top mode + actions + layout bar (wraps cleanly on narrow windows, never overlaps)
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    let clips_lbl = format!("Clips ({})", self.anim_catalog.len());
+                    let poses_lbl = format!(".dat Poses ({})", self.studio_pose_files.len());
+                    if ui
+                        .selectable_label(!self.anim_tab_poses, RichText::new(clips_lbl).size(12.5).strong())
+                        .clicked()
+                    {
+                        self.anim_tab_poses = false;
+                    }
+                    if ui
+                        .selectable_label(self.anim_tab_poses, RichText::new(poses_lbl).size(12.5).strong())
+                        .clicked()
+                    {
+                        self.anim_tab_poses = true;
+                    }
+                    ui.separator();
+                    if ui.small_button("Refresh").clicked() {
+                        trigger_refresh = true;
+                    }
+                    if self.anim_tab_poses && ui.small_button("Load .dat...").clicked() {
+                        trigger_load_dat = true;
+                    }
+                    if ui.small_button("Clear").clicked() {
+                        trigger_clear = true;
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Cols:").size(11.0).color(Color32::from_rgb(165, 178, 205)));
+                    let col_txt = if self.pose_browser_columns == 0 {
+                        "Auto".to_string()
+                    } else {
+                        self.pose_browser_columns.to_string()
+                    };
+                    egui::ComboBox::from_id_salt("pose_browser_cols_cb")
+                        .width(62.0)
+                        .selected_text(col_txt)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.pose_browser_columns, 0, "Auto");
+                            for n in 2..=6 {
+                                ui.selectable_value(&mut self.pose_browser_columns, n, format!("{n} cols"));
+                            }
+                        });
+                    ui.checkbox(&mut self.pose_browser_show_preview_slots, "Preview Slots")
+                        .on_hover_text("Show card preview frames (ready for pose thumbnails)");
+                });
+
+                ui.add_space(4.0);
+
+                // Category/Folder + Search filter row (responsive & wrapping)
+                let total_count = if !self.anim_tab_poses {
+                    self.anim_catalog.len()
+                } else {
+                    self.studio_pose_files.len()
+                };
+                let win_w = ui.available_width();
+                let combo_w = (win_w * 0.34).clamp(130.0, 220.0);
+                let search_w = (win_w * 0.34).clamp(130.0, 220.0);
+
+                let mut filtered_indices: Vec<usize> = Vec::new();
+                if !self.anim_tab_poses {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.label(RichText::new("Category:").size(11.5));
+                        let cur_cat = self
+                            .anim_categories
+                            .get(self.anim_cat_idx)
+                            .cloned()
+                            .unwrap_or_else(|| "All".to_string());
+                        egui::ComboBox::from_id_salt("pose_browser_anim_cat")
+                            .width(combo_w)
+                            .height(300.0)
+                            .truncate()
+                            .selected_text(cur_cat)
+                            .show_ui(ui, |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                for (i, c) in self.anim_categories.iter().enumerate() {
+                                    ui.selectable_value(&mut self.anim_cat_idx, i, c);
+                                }
+                            });
+                        ui.label(RichText::new("Search:").size(11.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.anim_search)
+                                .desired_width(search_w)
+                                .hint_text("Search clip name, category, id..."),
+                        );
+                        if !self.anim_search.is_empty() && ui.small_button("×").clicked() {
+                            self.anim_search.clear();
+                        }
+                    });
+
+                    let sel_cat = self
+                        .anim_categories
+                        .get(self.anim_cat_idx)
+                        .map(String::as_str)
+                        .unwrap_or("All");
+                    let q = self.anim_search.trim().to_ascii_lowercase();
+                    for (i, entry) in self.anim_catalog.iter().enumerate() {
+                        if sel_cat != "All" && entry.category != sel_cat {
+                            continue;
+                        }
+                        if !q.is_empty()
+                            && !entry.name.to_ascii_lowercase().contains(&q)
+                            && !entry.name_raw.to_ascii_lowercase().contains(&q)
+                            && !entry.category.to_ascii_lowercase().contains(&q)
+                            && !entry.clip.to_ascii_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        filtered_indices.push(i);
+                    }
+                } else {
+                    let mut folders: BTreeSet<String> = BTreeSet::new();
+                    for pe in &self.studio_pose_files {
+                        if !pe.folder.is_empty() {
+                            folders.insert(pe.folder.clone());
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.label(RichText::new("Folder:").size(11.5));
+                        let cur_f = if self.pose_browser_folder.is_empty() {
+                            "All Folders".to_string()
+                        } else {
+                            self.pose_browser_folder.clone()
+                        };
+                        egui::ComboBox::from_id_salt("pose_browser_dat_folder")
+                            .width(combo_w)
+                            .height(300.0)
+                            .truncate()
+                            .selected_text(cur_f)
+                            .show_ui(ui, |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                ui.selectable_value(&mut self.pose_browser_folder, String::new(), "All Folders");
+                                for f in &folders {
+                                    ui.selectable_value(&mut self.pose_browser_folder, f.clone(), f);
+                                }
+                            });
+                        ui.label(RichText::new("Search:").size(11.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.pose_search)
+                                .desired_width(search_w)
+                                .hint_text("Filter .dat pose name or folder..."),
+                        );
+                        if !self.pose_search.is_empty() && ui.small_button("×").clicked() {
+                            self.pose_search.clear();
+                        }
+                    });
+
+                    let q = self.pose_search.trim().to_ascii_lowercase();
+                    for (i, pe) in self.studio_pose_files.iter().enumerate() {
+                        if !self.pose_browser_folder.is_empty() && pe.folder != self.pose_browser_folder {
+                            continue;
+                        }
+                        if !q.is_empty()
+                            && !pe.name.to_ascii_lowercase().contains(&q)
+                            && !pe.name_raw.to_ascii_lowercase().contains(&q)
+                            && !pe.folder.to_ascii_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        filtered_indices.push(i);
+                    }
+                }
+
+                // Status line (own row so it never collides with playback controls)
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Showing {} / {}", filtered_indices.len(), total_count))
+                            .size(10.5)
+                            .color(Color32::from_rgb(138, 150, 175)),
+                    );
+                    if !self.anim_loading_status.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(&self.anim_loading_status)
+                                .size(10.5)
+                                .color(Color32::from_rgb(170, 200, 235)),
+                        );
+                    }
+                });
+
+                // Dedicated playback controls row when an animation clip is active
+                if let Some(anim) = self.active_anim.clone() {
+                    let dur = anim.duration.max(0.01);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        let play_lbl = if self.anim_playing { "Pause" } else { "Play" };
+                        if ui.small_button(play_lbl).clicked() {
+                            self.anim_playing = !self.anim_playing;
+                            self.mesh_dirty = true;
+                        }
+                        ui.checkbox(&mut self.anim_loop, "Loop");
+                        ui.add(
+                            egui::DragValue::new(&mut self.anim_speed)
+                                .range(0.1..=2.5)
+                                .speed(0.05)
+                                .suffix("x"),
+                        );
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.anim_time, 0.0..=dur)
+                                    .text(format!("/ {dur:.2}s"))
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            self.mesh_dirty = true;
+                        }
+                    });
+                }
+
+                ui.separator();
+
+                // Virtualized multi-column tile grid (handles 4,600+ clips at 60+ FPS)
+                let avail_w = (ui.available_width() - 14.0).max(200.0);
+                let cols = if self.pose_browser_columns == 0 {
+                    let target_w = if self.pose_browser_show_preview_slots { 168.0 } else { 188.0 };
+                    ((avail_w / target_w).floor() as usize).clamp(2, 6)
+                } else {
+                    self.pose_browser_columns.clamp(2, 6)
+                };
+                let gap = 8.0;
+                let tile_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(105.0);
+                let preview_h = if self.pose_browser_show_preview_slots { 68.0 } else { 0.0 };
+                let tile_h = if self.pose_browser_show_preview_slots {
+                    preview_h + 46.0
+                } else {
+                    44.0
+                };
+                let row_h = tile_h + gap;
+                let row_count = filtered_indices.len().div_ceil(cols);
+
+                if filtered_indices.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(if total_count == 0 {
+                                "No poses or animations loaded yet"
+                            } else {
+                                "No poses match the current filter"
+                            })
+                            .size(13.0)
+                            .color(Color32::from_rgb(135, 145, 168)),
+                        );
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("pose_browser_grid_scroll")
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, row_count, |ui, row_range| {
+                            for row in row_range {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    let start = row * cols;
+                                    let end = (start + cols).min(filtered_indices.len());
+                                    for &idx in &filtered_indices[start..end] {
+                                        let (title, subtitle, tooltip, badge, preview_key, is_sel) =
+                                            if !self.anim_tab_poses {
+                                                let e = &self.anim_catalog[idx];
+                                                let sel = self
+                                                    .active_anim_key
+                                                    .as_ref()
+                                                    .is_some_and(|(b, c)| b == &e.bundle && c == &e.clip);
+                                                (
+                                                    e.name.as_str(),
+                                                    e.category.as_str(),
+                                                    format!("{}\n[{}]\n{}: {}", e.name, e.category, e.bundle, e.clip),
+                                                    "CLIP",
+                                                    format!("clip:{}::{}", e.bundle, e.clip),
+                                                    sel,
+                                                )
+                                            } else {
+                                                let pe = &self.studio_pose_files[idx];
+                                                let sel = self
+                                                    .active_pose_path
+                                                    .as_deref()
+                                                    .is_some_and(|p| p == pe.path);
+                                                let sub = if pe.folder.is_empty() {
+                                                    "Studio Pose"
+                                                } else {
+                                                    pe.folder.as_str()
+                                                };
+                                                let tip = if pe.folder.is_empty() {
+                                                    pe.name.clone()
+                                                } else {
+                                                    format!("{}/{}", pe.folder, pe.name)
+                                                };
+                                                (
+                                                    pe.name.as_str(),
+                                                    sub,
+                                                    tip,
+                                                    ".DAT",
+                                                    format!("dat:{}", pe.path),
+                                                    sel,
+                                                )
+                                            };
+
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(tile_w, tile_h),
+                                            egui::Sense::click(),
+                                        );
+                                        let hovered = resp.hovered();
+                                        let bg = if is_sel {
+                                            Color32::from_rgb(66, 30, 56)
+                                        } else if hovered {
+                                            Color32::from_rgb(33, 39, 56)
+                                        } else {
+                                            Color32::from_rgb(24, 29, 41)
+                                        };
+                                        let border = if is_sel {
+                                            Stroke::new(1.6, Color32::from_rgb(240, 96, 165))
+                                        } else if hovered {
+                                            Stroke::new(1.0, Color32::from_rgb(115, 130, 170))
+                                        } else {
+                                            Stroke::new(1.0, Color32::from_rgb(44, 52, 74))
+                                        };
+                                        let p = ui.painter();
+                                        p.rect(rect, CornerRadius::same(7), bg, border, egui::StrokeKind::Inside);
+
+                                        let mut text_top = rect.top() + 6.0;
+                                        if self.pose_browser_show_preview_slots {
+                                            let prev_rect = egui::Rect::from_min_max(
+                                                egui::pos2(rect.left() + 5.0, rect.top() + 5.0),
+                                                egui::pos2(rect.right() - 5.0, rect.top() + 5.0 + preview_h),
+                                            );
+                                            if let Some(tex_id) = self.pose_previews.get(&preview_key) {
+                                                p.image(
+                                                    tex_id,
+                                                    prev_rect,
+                                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            } else {
+                                                p.rect(
+                                                    prev_rect,
+                                                    CornerRadius::same(5),
+                                                    Color32::from_rgb(16, 20, 30),
+                                                    Stroke::new(1.0, Color32::from_rgb(36, 43, 62)),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                p.text(
+                                                    prev_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    badge,
+                                                    egui::FontId::proportional(11.0),
+                                                    if is_sel {
+                                                        Color32::from_rgb(245, 130, 185)
+                                                    } else {
+                                                        Color32::from_rgb(76, 88, 118)
+                                                    },
+                                                );
+                                            }
+                                            text_top = prev_rect.bottom() + 4.0;
+                                        }
+
+                                        let text_rect = egui::Rect::from_min_max(
+                                            egui::pos2(rect.left() + 7.0, text_top),
+                                            egui::pos2(rect.right() - 7.0, rect.bottom() - 4.0),
+                                        );
+                                        let mut child_ui = ui.new_child(
+                                            egui::UiBuilder::new()
+                                                .max_rect(text_rect)
+                                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                                        );
+                                        child_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                        child_ui.add(
+                                            egui::Label::new(
+                                                RichText::new(title)
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(if is_sel {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        Color32::from_rgb(225, 232, 246)
+                                                    }),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        child_ui.add(
+                                            egui::Label::new(
+                                                RichText::new(subtitle)
+                                                    .size(10.0)
+                                                    .color(if is_sel {
+                                                        Color32::from_rgb(235, 175, 205)
+                                                    } else {
+                                                        Color32::from_rgb(130, 144, 172)
+                                                    }),
+                                            )
+                                            .selectable(false),
+                                        );
+
+                                        if resp.clicked() {
+                                            if !self.anim_tab_poses {
+                                                let e = &self.anim_catalog[idx];
+                                                picked_clip = Some((e.bundle.clone(), e.clip.clone()));
+                                            } else {
+                                                let pe = &self.studio_pose_files[idx];
+                                                picked_pose = Some(PathBuf::from(&pe.path));
+                                            }
+                                        }
+                                        resp.on_hover_text(tooltip);
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
+                        });
+                }
+            });
+
+        self.pose_browser_open = open;
+
+        if trigger_refresh && self.abdata_dir.exists() {
+            self.anim_catalog_requested = true;
+            self.request_seq += 1;
+            self.backend.send_list_animations(self.request_seq);
+            self.anim_loading_status = "Scanning abdata/UserData...".into();
+        }
+        if trigger_clear {
+            self.active_anim = None;
+            self.active_anim_key = None;
+            self.active_studio_pose = None;
+            self.active_pose_path = None;
+            self.pending_anim_seek_norm = None;
+            self.anim_loading_status.clear();
+            self.mesh_dirty = true;
+        }
+        if trigger_load_dat {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("Koikatsu Studio Pose", &["dat"])
+                .pick_file()
+            {
+                self.apply_studio_pose_from_path(&p);
+            }
+        }
+        if let Some((b, c)) = picked_clip {
+            self.active_studio_pose = None;
+            self.active_pose_path = None;
+            self.request_anim_entry(&b, &c, None);
+        }
+        if let Some(p) = picked_pose {
+            self.apply_studio_pose_from_path(&p);
+        }
+    }
 }
 
 fn cover_uv(viewport: Vec2, tex_size: Vec2) -> egui::Rect {
@@ -5581,6 +6799,17 @@ impl eframe::App for KoiRustsuApp {
         self.poll_browser_scans(ctx);
 
         let t = self.start_time.elapsed().as_secs_f32();
+        if !wants_kb {
+            let (hit_shot, hit_rec) = ctx.input(|i| (i.key_pressed(egui::Key::F12), i.key_pressed(egui::Key::F11)));
+            if hit_shot {
+                self.pending_screenshot = true;
+                ctx.request_repaint();
+            }
+            if hit_rec {
+                self.toggle_recording(t);
+                ctx.request_repaint();
+            }
+        }
         let anim_dt = if self.last_anim_step_t > 0.0 {
             (t - self.last_anim_step_t).clamp(0.0, 0.05)
         } else {
@@ -5611,7 +6840,7 @@ impl eframe::App for KoiRustsuApp {
         if self.animate_pose || self.auto_blink || has_part_anim || (self.rig.is_some() && !self.db_solver.is_settled()) {
             self.mesh_dirty = true;
             ctx.request_repaint();
-        } else if self.is_loading_assets {
+        } else if self.is_loading_assets || self.video_recorder.is_some() || self.pending_start_rec || self.pending_screenshot {
             ctx.request_repaint();
         }
         if self.mesh_dirty {
@@ -5621,6 +6850,7 @@ impl eframe::App for KoiRustsuApp {
         self.draw_top_bar(ctx);
         self.draw_left_panel(ctx);
         self.draw_right_panel(ctx);
+        self.draw_pose_browser_window(ctx);
         self.draw_tag_editor_modal(ctx);
         self.draw_advanced_costume_modal(ctx);
         self.draw_copy_clothes_modal(ctx);
@@ -5630,5 +6860,51 @@ impl eframe::App for KoiRustsuApp {
         if let Some(rs) = frame.wgpu_render_state() {
             self.draw_viewport(ctx, rs, t);
         }
+        self.sync_config_autosave(t);
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(rec) = self.video_recorder.take() {
+            let _ = rec.finish();
+        }
+        let cur = self.capture_config();
+        if cur != self.last_saved_config || !self.config_path.exists() {
+            let _ = cur.save_atomic(&self.config_path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_config_roundtrips_to_separate_json_file() {
+        let tmp_path = std::env::temp_dir().join("koirustsu_test_config_roundtrip.json");
+        let _ = std::fs::remove_file(&tmp_path);
+        let mut cfg = AppConfig::default();
+        cfg.abdata_dir = r"D:\Games\Koikatsu\abdata".to_string();
+        cfg.bg_mode = BgMode::Static;
+        cfg.static_bg_color = [0.22, 0.33, 0.44];
+        cfg.shadow_density = 62.5;
+        cfg.outline_thickness = 18.0;
+        cfg.enable_hair_physics = false;
+        cfg.pose_browser_columns = 4;
+        cfg.pose_browser_show_preview_slots = false;
+
+        cfg.save_atomic(&tmp_path).expect("save config.json");
+        assert!(tmp_path.exists());
+
+        let loaded = AppConfig::load(&tmp_path).expect("load config.json");
+        assert_eq!(loaded, cfg);
+
+        // Partial/legacy JSON with missing new fields must load cleanly via #[serde(default)]
+        std::fs::write(&tmp_path, r#"{"shadow_density": 42.0, "pose_browser_columns": 99}"#).unwrap();
+        let partial = AppConfig::load(&tmp_path).expect("load partial config");
+        assert!((partial.shadow_density - 42.0).abs() < 1e-4);
+        assert_eq!(partial.pose_browser_columns, 6, "out-of-range columns should clamp to 6");
+        assert!(partial.enable_breast_physics, "missing fields must fall back to defaults");
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
