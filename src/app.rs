@@ -2048,7 +2048,7 @@ impl KoiRustsuApp {
                 ui.horizontal_centered(|ui| {
                     // Brand
                     ui.add(feather_icon(
-                        egui::include_image!("../assets/icons/feather.svg"),
+                        egui::include_image!("../assets/icons/feather/feather.svg"),
                         17.0,
                         Color32::from_rgb(255, 110, 170),
                     ));
@@ -2062,14 +2062,14 @@ impl KoiRustsuApp {
 
                     // Category Tabs with Feather Icons
                     let tabs = [
-                        (NavTab::Cards, "Cards", egui::include_image!("../assets/icons/grid.svg")),
-                        (NavTab::Costumes, "Costumes", egui::include_image!("../assets/icons/image.svg")),
-                        (NavTab::Face, "Face", egui::include_image!("../assets/icons/smile.svg")),
-                        (NavTab::Body, "Body", egui::include_image!("../assets/icons/user.svg")),
-                        (NavTab::Hair, "Hair", egui::include_image!("../assets/icons/scissors.svg")),
-                        (NavTab::Outfit, "Outfit", egui::include_image!("../assets/icons/layers.svg")),
-                        (NavTab::Info, "Info", egui::include_image!("../assets/icons/info.svg")),
-                        (NavTab::Settings, "Settings", egui::include_image!("../assets/icons/settings.svg")),
+                        (NavTab::Cards, "Cards", egui::include_image!("../assets/icons/feather/grid.svg")),
+                        (NavTab::Costumes, "Costumes", egui::include_image!("../assets/icons/feather/image.svg")),
+                        (NavTab::Face, "Face", egui::include_image!("../assets/icons/feather/smile.svg")),
+                        (NavTab::Body, "Body", egui::include_image!("../assets/icons/feather/user.svg")),
+                        (NavTab::Hair, "Hair", egui::include_image!("../assets/icons/feather/scissors.svg")),
+                        (NavTab::Outfit, "Outfit", egui::include_image!("../assets/icons/feather/layers.svg")),
+                        (NavTab::Info, "Info", egui::include_image!("../assets/icons/feather/info.svg")),
+                        (NavTab::Settings, "Settings", egui::include_image!("../assets/icons/feather/settings.svg")),
                     ];
                     for (tab, label, icon_src) in tabs {
                         let active = self.active_tab == tab && self.left_panel_open;
@@ -2134,9 +2134,9 @@ impl KoiRustsuApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let r_icon = if self.right_panel_open {
-                            egui::include_image!("../assets/icons/chevron-right.svg")
+                            egui::include_image!("../assets/icons/feather/chevron-right.svg")
                         } else {
-                            egui::include_image!("../assets/icons/chevron-left.svg")
+                            egui::include_image!("../assets/icons/feather/chevron-left.svg")
                         };
                         if ui
                             .add(egui::Button::image_and_text(
@@ -2150,7 +2150,7 @@ impl KoiRustsuApp {
                         if ui
                             .add(egui::Button::image_and_text(
                                 feather_icon(
-                                    egui::include_image!("../assets/icons/folder.svg"),
+                                    egui::include_image!("../assets/icons/feather/folder.svg"),
                                     14.0,
                                     Color32::from_rgb(200, 210, 230),
                                 ),
@@ -2253,12 +2253,12 @@ impl KoiRustsuApp {
             CatalogKind::Cards => (
                 "Character Cards",
                 "cards",
-                egui::include_image!("../assets/icons/grid.svg"),
+                egui::include_image!("../assets/icons/feather/grid.svg"),
             ),
             CatalogKind::Coordinates => (
                 "Costumes",
                 "costumes",
-                egui::include_image!("../assets/icons/image.svg"),
+                egui::include_image!("../assets/icons/feather/image.svg"),
             ),
         };
 
@@ -2276,7 +2276,7 @@ impl KoiRustsuApp {
                     if ui
                         .add(egui::Button::image_and_text(
                             feather_icon(
-                                egui::include_image!("../assets/icons/folder.svg"),
+                                egui::include_image!("../assets/icons/feather/folder.svg"),
                                 13.0,
                                 Color32::from_rgb(200, 210, 230),
                             ),
@@ -2299,7 +2299,7 @@ impl KoiRustsuApp {
                     if ui
                         .add(egui::Button::image_and_text(
                             feather_icon(
-                                egui::include_image!("../assets/icons/refresh-cw.svg"),
+                                egui::include_image!("../assets/icons/feather/refresh-cw.svg"),
                                 13.0,
                                 Color32::from_rgb(200, 210, 230),
                             ),
@@ -2384,7 +2384,7 @@ impl KoiRustsuApp {
             let active_pill_count = b.tag_filters.len() + b.folder_filters.len() + adv_active_count;
             ui.horizontal(|ui| {
                 ui.add(feather_icon(
-                    egui::include_image!("../assets/icons/search.svg"),
+                    egui::include_image!("../assets/icons/feather/search.svg"),
                     14.0,
                     Color32::from_rgb(150, 160, 185),
                 ));
@@ -2420,7 +2420,7 @@ impl KoiRustsuApp {
                 }
                 if ui
                     .add(egui::Button::image(feather_icon(
-                        egui::include_image!("../assets/icons/x.svg"),
+                        egui::include_image!("../assets/icons/feather/x.svg"),
                         13.0,
                         Color32::from_rgb(185, 195, 215),
                     )))
@@ -4456,9 +4456,17 @@ impl KoiRustsuApp {
         // Helper for Koikatsu-style 0..100 integer slider (SliderUnlocker-safe, never clamps out-of-range!) + Reset button
         let draw_kk_shape_slider = |ui: &mut egui::Ui, label: &str, val: &mut f32, default_v: f32| -> bool {
             let mut ch = false;
+            let avail = ui.available_width();
+            let slider_w = (avail - 210.0).clamp(56.0, 120.0);
+            let label_w = (avail - slider_w - 104.0).max(68.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(11.5));
+                ui.add_sized(
+                    [label_w, 18.0],
+                    egui::Label::new(RichText::new(label).size(11.5)).truncate(),
+                )
+                .on_hover_text(label);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().slider_width = slider_w;
                     if ui
                         .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0)))
                         .clicked()
@@ -4491,9 +4499,17 @@ impl KoiRustsuApp {
          -> bool {
             let mut cur = get_abm_bone_value(abm, bone, coord_idx, field);
             let mut ch = false;
+            let avail = ui.available_width();
+            let slider_w = (avail - 210.0).clamp(56.0, 120.0);
+            let label_w = (avail - slider_w - 104.0).max(68.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(11.5).color(adv_color));
+                ui.add_sized(
+                    [label_w, 18.0],
+                    egui::Label::new(RichText::new(label).size(11.5).color(adv_color)).truncate(),
+                )
+                .on_hover_text(label);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().slider_width = slider_w;
                     if ui
                         .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0)))
                         .clicked()
@@ -4543,9 +4559,17 @@ impl KoiRustsuApp {
          -> bool {
             let mut cur = get_abm_pair_value(abm, bone_l, bone_r, coord_idx, side, field);
             let mut ch = false;
+            let avail = ui.available_width();
+            let slider_w = (avail - 210.0).clamp(56.0, 120.0);
+            let label_w = (avail - slider_w - 104.0).max(68.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(11.5).color(adv_color));
+                ui.add_sized(
+                    [label_w, 18.0],
+                    egui::Label::new(RichText::new(label).size(11.5).color(adv_color)).truncate(),
+                )
+                .on_hover_text(label);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().slider_width = slider_w;
                     if ui
                         .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0)))
                         .clicked()
@@ -4576,8 +4600,15 @@ impl KoiRustsuApp {
         let draw_picker_row = |ui: &mut egui::Ui, label: &str, target: PT, current_name: &str| -> bool {
             let is_open = active_picker == Some(target);
             let mut clicked = false;
+            let avail = ui.available_width();
+            let btn_w = (avail * 0.48).clamp(105.0, 150.0);
+            let label_w = (avail - btn_w - 10.0).max(68.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(11.5));
+                ui.add_sized(
+                    [label_w, 20.0],
+                    egui::Label::new(RichText::new(label).size(11.5)).truncate(),
+                )
+                .on_hover_text(label);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let btn = egui::Button::new(
                         RichText::new(format!("{current_name} ▸")).size(11.0).color(if is_open {
@@ -4591,7 +4622,7 @@ impl KoiRustsuApp {
                     } else {
                         Color32::from_rgb(38, 44, 60)
                     })
-                    .min_size(egui::vec2(140.0, 20.0));
+                    .min_size(egui::vec2(btn_w, 20.0));
                     if ui.add(btn).clicked() {
                         clicked = true;
                     }
@@ -4638,9 +4669,13 @@ impl KoiRustsuApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             // === 1. General (matches Koikatsu General tab) ===
-            egui::CollapsingHeader::new(RichText::new("General").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "General",
+                egui::include_image!("../assets/icons/uix/face.svg"),
+                None,
+                false,
+                |ui| {
                     if draw_picker_row(ui, "Face Type", PT::HeadType, &head_lbl) {
                         picker_to_open = Some(PT::HeadType);
                     }
@@ -4673,9 +4708,13 @@ impl KoiRustsuApp {
 
             // === 2. Head (KKABMX — shown only when Advanced chara edit is enabled) ===
             if show_adv {
-                egui::CollapsingHeader::new(RichText::new("Head").strong().size(12.5).color(adv_color))
-                    .default_open(false)
-                    .show(ui, |ui| {
+                draw_icon_collapsing_section(
+                    ui,
+                    "Head",
+                    egui::include_image!("../assets/icons/uix/head.svg"),
+                    Some(adv_color),
+                    false,
+                    |ui| {
                         let abm = &mut self.card.abm_bone_data;
                         abm_changed |= draw_abm_single_slider(ui, "Head Scale", abm, "cf_J_FaceBase", AbmField::UniformScale);
                         abm_changed |= draw_abm_single_slider(ui, "Head Position", abm, "cf_J_FaceBase", AbmField::Length);
@@ -4689,9 +4728,13 @@ impl KoiRustsuApp {
             }
 
             // === 3. Ears ===
-            egui::CollapsingHeader::new(RichText::new("Ears").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Ears",
+                egui::include_image!("../assets/icons/uix/ear.svg"),
+                None,
+                false,
+                |ui| {
                     for idx in 47..=51 {
                         if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
                             face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
@@ -4712,9 +4755,13 @@ impl KoiRustsuApp {
                 });
 
             // === 4. Jaw ===
-            egui::CollapsingHeader::new(RichText::new("Jaw").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Jaw",
+                egui::include_image!("../assets/icons/uix/chin.svg"),
+                None,
+                false,
+                |ui| {
                     for idx in 6..=13 {
                         if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
                             face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
@@ -4731,9 +4778,13 @@ impl KoiRustsuApp {
                 });
 
             // === 5. Cheeks ===
-            egui::CollapsingHeader::new(RichText::new("Cheeks").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Cheeks",
+                egui::include_image!("../assets/icons/uix/cheek-blush.svg"),
+                None,
+                false,
+                |ui| {
                     for idx in 14..=18 {
                         if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
                             face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
@@ -4761,9 +4812,13 @@ impl KoiRustsuApp {
                 });
 
             // === 6. Eyebrows ===
-            egui::CollapsingHeader::new(RichText::new("Eyebrows").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Eyebrows",
+                egui::include_image!("../assets/icons/uix/eyebrow.svg"),
+                None,
+                false,
+                |ui| {
                     for idx in 19..=23 {
                         if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
                             face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
@@ -4775,9 +4830,7 @@ impl KoiRustsuApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Eyebrow Color").size(11.5));
-                        face_changed |= ui
-                            .color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyebrow_color)
-                            .changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.eyebrow_color);
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Eyebrows Show Through Hair").size(11.0));
@@ -4830,9 +4883,13 @@ impl KoiRustsuApp {
 
             // === 7. Upper Eyelashes (KKABMX — shown only when Advanced chara edit is enabled) ===
             if show_adv {
-                egui::CollapsingHeader::new(RichText::new("Upper Eyelashes").strong().size(12.5).color(adv_color))
-                    .default_open(false)
-                    .show(ui, |ui| {
+                draw_icon_collapsing_section(
+                    ui,
+                    "Upper Eyelashes",
+                    egui::include_image!("../assets/icons/uix/eyelashes.svg"),
+                    Some(adv_color),
+                    false,
+                    |ui| {
                         let pairs = [
                             ("ulash_1", "Upper Eyelashes Scale 1", "cf_J_Eye01_s_L", "cf_J_Eye01_s_R"),
                             ("ulash_2", "Upper Eyelashes Scale 2", "cf_J_Eye02_s_L", "cf_J_Eye02_s_R"),
@@ -4850,9 +4907,13 @@ impl KoiRustsuApp {
                     });
 
                 // === 8. Lower Eyelashes (KKABMX) ===
-                egui::CollapsingHeader::new(RichText::new("Lower Eyelashes").strong().size(12.5).color(adv_color))
-                    .default_open(false)
-                    .show(ui, |ui| {
+                draw_icon_collapsing_section(
+                    ui,
+                    "Lower Eyelashes",
+                    egui::include_image!("../assets/icons/uix/false-eyelashes.svg"),
+                    Some(adv_color),
+                    false,
+                    |ui| {
                         let pairs = [
                             ("llash_1", "Lower Eyelashes Scale 1", "cf_J_Eye06_s_L", "cf_J_Eye06_s_R"),
                             ("llash_2", "Lower Eyelashes Scale 2", "cf_J_Eye07_s_L", "cf_J_Eye07_s_R"),
@@ -4869,9 +4930,13 @@ impl KoiRustsuApp {
             }
 
             // === 9. Eyes (exact match to Koikatsu Eyes tab) ===
-            egui::CollapsingHeader::new(RichText::new("Eyes").strong().size(12.5))
-                .default_open(true)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Eyes",
+                egui::include_image!("../assets/icons/uix/eye.svg"),
+                None,
+                true,
+                |ui| {
                     for idx in 24..=37 {
                         if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
                             face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
@@ -4886,30 +4951,13 @@ impl KoiRustsuApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Eyeliner Color").size(11.5));
-                        face_changed |= ui
-                            .color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyeline_color)
-                            .changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.eyeline_color);
                     });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Eye Open Max").size(11.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0)))
-                                .clicked()
-                            {
-                                self.eye_open = 1.0;
-                                self.card.status.eyes_open_max = 1.0;
-                                face_changed = true;
-                            }
-                            let mut pct = (self.eye_open * 100.0).round() as i32;
-                            if ui.add(egui::Slider::new(&mut pct, 0..=100)).changed() {
-                                let v = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                                self.eye_open = v;
-                                self.card.status.eyes_open_max = v;
-                                face_changed = true;
-                            }
-                        });
-                    });
+                    if draw_kk_shape_slider(ui, "Eye Open Max", &mut self.eye_open, 1.0) {
+                        self.eye_open = self.eye_open.clamp(0.0, 1.0);
+                        self.card.status.eyes_open_max = self.eye_open;
+                        face_changed = true;
+                    }
                     let mut disable_blink = !self.auto_blink;
                     if ui.checkbox(&mut disable_blink, "Disable Character Blinking").changed() {
                         self.auto_blink = !disable_blink;
@@ -4920,9 +4968,13 @@ impl KoiRustsuApp {
 
             // === 10. Eyes 2 (KKABMX — shown only when Advanced chara edit is enabled) ===
             if show_adv {
-                egui::CollapsingHeader::new(RichText::new("Eyes 2").strong().size(12.5).color(adv_color))
-                    .default_open(false)
-                    .show(ui, |ui| {
+                draw_icon_collapsing_section(
+                    ui,
+                    "Eyes 2",
+                    egui::include_image!("../assets/icons/uix/eye-cog.svg"),
+                    Some(adv_color),
+                    false,
+                    |ui| {
                         abm_changed |= draw_abm_single_slider(ui, "Both Eyeballs Scale", &mut self.card.abm_bone_data, "cf_J_Eye_tz", AbmField::UniformScale);
                         ui.separator();
                         let s_eb1 = draw_abm_side_row(ui, &mut self.abm_side_sel, "eyeball_1");
@@ -4934,19 +4986,23 @@ impl KoiRustsuApp {
             }
 
             // === 11. Iris (matches 11iris.png) ===
-            egui::CollapsingHeader::new(RichText::new("Iris").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Iris",
+                egui::include_image!("../assets/icons/uix/pupil-response.svg"),
+                None,
+                false,
+                |ui| {
                     if draw_picker_row(ui, "Sclera Type", PT::Sclera, &sclera_lbl) {
                         picker_to_open = Some(PT::Sclera);
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Color of Eye Whites 1").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.white_base_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.white_base_color);
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Color of Eye Whites 2").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.white_sub_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.white_sub_color);
                     });
                     ui.separator();
                     if draw_picker_row(ui, "Upper Highlight Type", PT::HighlightUp, &hl_up_lbl) {
@@ -4954,14 +5010,14 @@ impl KoiRustsuApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Upper Highlight Color").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.hl_up_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.hl_up_color);
                     });
                     if draw_picker_row(ui, "Lower Highlight Type", PT::HighlightDown, &hl_dn_lbl) {
                         picker_to_open = Some(PT::HighlightDown);
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Lower Highlight Color").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.hl_down_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.hl_down_color);
                     });
                     face_changed |= draw_kk_shape_slider(ui, "Upper Highlight Vertical", &mut self.card.custom.face.hl_up_y, 0.5);
                     face_changed |= draw_kk_shape_slider(ui, "Lower Highlight Vertical", &mut self.card.custom.face.hl_down_y, 0.5);
@@ -4991,7 +5047,7 @@ impl KoiRustsuApp {
                     let mut c2 = self.card.custom.face.pupil[iris_idx].sub_color;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Iris Color 1").size(11.5));
-                        if ui.color_edit_button_rgba_unmultiplied(&mut c1).changed() {
+                        if edit_srgb_rgba(ui, &mut c1) {
                             if side == 0 || side == 1 {
                                 self.card.custom.face.pupil[0].base_color = c1;
                             }
@@ -5003,7 +5059,7 @@ impl KoiRustsuApp {
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Iris Color 2").size(11.5));
-                        if ui.color_edit_button_rgba_unmultiplied(&mut c2).changed() {
+                        if edit_srgb_rgba(ui, &mut c2) {
                             if side == 0 || side == 1 {
                                 self.card.custom.face.pupil[0].sub_color = c2;
                             }
@@ -5058,9 +5114,13 @@ impl KoiRustsuApp {
                 });
 
             // === 12. Eye Overlays (matches 12eyeoverlay.png & 12eyeoverlay-2.png) ===
-            egui::CollapsingHeader::new(RichText::new("Eye Overlays").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Eye Overlays",
+                egui::include_image!("../assets/icons/uix/layers.svg"),
+                None,
+                false,
+                |ui| {
                     ui.checkbox(&mut self.eye_overlay_per_outfit, "Use different overlays per outfit");
                     ui.separator();
 
@@ -5144,9 +5204,13 @@ impl KoiRustsuApp {
                 });
 
             // === 13. Nose (matches 13nose.png) ===
-            egui::CollapsingHeader::new(RichText::new("Nose").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Nose",
+                egui::include_image!("../assets/icons/uix/nose.svg"),
+                None,
+                false,
+                |ui| {
                     for idx in 38..=40 {
                         if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
                             face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
@@ -5168,9 +5232,13 @@ impl KoiRustsuApp {
                 });
 
             // === 14. Mouth (matches 14mouth.png) ===
-            egui::CollapsingHeader::new(RichText::new("Mouth").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Mouth",
+                egui::include_image!("../assets/icons/uix/mouth.svg"),
+                None,
+                false,
+                |ui| {
                     let mp_idx = (self.mouth_ptn.max(0) as usize).min(crate::rig::MOUTH_PATTERNS.len() - 1);
                     let mp_label = format!("{mp_idx:02}: {}", crate::rig::MOUTH_PATTERNS[mp_idx].name);
                     ui.horizontal(|ui| {
@@ -5203,7 +5271,7 @@ impl KoiRustsuApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Lip Line Color").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.lip_line_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.lip_line_color);
                     });
                     face_changed |= draw_kk_shape_slider(ui, "Lip Gloss", &mut self.card.custom.face.lip_gloss_power, 0.0);
                     ui.checkbox(&mut self.card.custom.face.double_tooth, "Enable Fangs")
@@ -5213,9 +5281,13 @@ impl KoiRustsuApp {
 
             // === 15. Mouth 2 (KKABMX — shown only when Advanced chara edit is enabled) ===
             if show_adv {
-                egui::CollapsingHeader::new(RichText::new("Mouth 2").strong().size(12.5).color(adv_color))
-                    .default_open(false)
-                    .show(ui, |ui| {
+                draw_icon_collapsing_section(
+                    ui,
+                    "Mouth 2",
+                    egui::include_image!("../assets/icons/uix/lips.svg"),
+                    Some(adv_color),
+                    false,
+                    |ui| {
                         abm_changed |= draw_abm_single_slider(ui, "Mouth Scale 1", &mut self.card.abm_bone_data, "cf_J_MouthBase_rx", AbmField::UniformScale);
                         abm_changed |= draw_abm_single_slider(ui, "Mouth Scale 2", &mut self.card.abm_bone_data, "cf_J_MouthBase_ty", AbmField::UniformScale);
                         ui.separator();
@@ -5228,15 +5300,19 @@ impl KoiRustsuApp {
             }
 
             // === 16. Mole (matches 16mole.png) ===
-            egui::CollapsingHeader::new(RichText::new("Mole").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Mole",
+                egui::include_image!("../assets/icons/uix/face-freckles.svg"),
+                None,
+                false,
+                |ui| {
                     if draw_picker_row(ui, "Mole Type", PT::Mole, &mole_lbl) {
                         picker_to_open = Some(PT::Mole);
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Mole Color").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.mole_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.mole_color);
                     });
                     face_changed |= draw_kk_shape_slider(ui, "Mole Horizontal Position", &mut self.card.custom.face.mole_layout[0], 0.5);
                     face_changed |= draw_kk_shape_slider(ui, "Mole Vertical Position", &mut self.card.custom.face.mole_layout[1], 0.4);
@@ -5259,15 +5335,19 @@ impl KoiRustsuApp {
                 });
 
             // === 17. Makeup (matches 17makeup.png) ===
-            egui::CollapsingHeader::new(RichText::new("Makeup").strong().size(12.5))
-                .default_open(false)
-                .show(ui, |ui| {
+            draw_icon_collapsing_section(
+                ui,
+                "Makeup",
+                egui::include_image!("../assets/icons/uix/blush.svg"),
+                None,
+                false,
+                |ui| {
                     if draw_picker_row(ui, "Eyeshadow Type", PT::Eyeshadow, &eyeshadow_lbl) {
                         picker_to_open = Some(PT::Eyeshadow);
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Eye Shadow Color").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyeshadow_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.eyeshadow_color);
                     });
                     ui.separator();
                     if draw_picker_row(ui, "Cheek Type", PT::Cheek, &cheek_lbl) {
@@ -5275,7 +5355,7 @@ impl KoiRustsuApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Cheek Color").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.cheek_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.cheek_color);
                     });
                     ui.separator();
                     if draw_picker_row(ui, "Lip Type", PT::Lip, &lip_lbl) {
@@ -5283,7 +5363,7 @@ impl KoiRustsuApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Lip Color").size(11.5));
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.lip_color).changed();
+                        face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.lip_color);
                     });
                     for slot in 0..2 {
                         ui.separator();
@@ -5294,7 +5374,7 @@ impl KoiRustsuApp {
                         }
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("Paint Color {num}")).size(11.5));
-                            face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.paint_color[slot]).changed();
+                            face_changed |= edit_srgb_rgba(ui, &mut self.card.custom.face.paint_color[slot]);
                         });
                         face_changed |= draw_kk_shape_slider(ui, &format!("Horizontal Position {num}"), &mut self.card.custom.face.paint_layout[slot][0], 0.5);
                         face_changed |= draw_kk_shape_slider(ui, &format!("Vertical Position {num}"), &mut self.card.custom.face.paint_layout[slot][1], 0.5);
@@ -5392,9 +5472,9 @@ impl KoiRustsuApp {
         let mut nip_tex_changed = false;
         ui.horizontal(|ui| {
             ui.label("Skin Main:");
-            changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.body.skin_main_color).changed();
+            changed |= edit_srgb_rgba(ui, &mut self.card.custom.body.skin_main_color);
             ui.label("Shadow:");
-            changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.body.skin_sub_color).changed();
+            changed |= edit_srgb_rgba(ui, &mut self.card.custom.body.skin_sub_color);
         });
         if !self.available_uncensors.is_empty() {
             let mut uncensor_changed = false;
@@ -5475,7 +5555,7 @@ impl KoiRustsuApp {
                         }
                     });
                 ui.label("Color:");
-                changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.body.nip_color).changed();
+                changed |= edit_srgb_rgba(ui, &mut self.card.custom.body.nip_color);
             });
             changed |= ui.add(egui::Slider::new(&mut self.card.custom.body.areola_size, 0.0..=1.0).text("Areola Size")).changed();
             changed |= ui.add(egui::Slider::new(&mut self.card.custom.body.nip_gloss_power, 0.0..=1.0).text("Nip Gloss")).changed();
@@ -5545,11 +5625,11 @@ impl KoiRustsuApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Base:");
-                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut hp.base_color).changed();
+                    changed |= edit_srgb_rgba(ui, &mut hp.base_color);
                     ui.label("Root:");
-                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut hp.start_color).changed();
+                    changed |= edit_srgb_rgba(ui, &mut hp.start_color);
                     ui.label("Tip:");
-                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut hp.end_color).changed();
+                    changed |= edit_srgb_rgba(ui, &mut hp.end_color);
                 });
                 changed |= ui.add(egui::Slider::new(&mut hp.length, 0.0..=1.0).text("Length")).changed();
             });
@@ -5757,7 +5837,7 @@ impl KoiRustsuApp {
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 for ci in cp.color_info.iter_mut().take(3).rev() {
-                                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut ci.base_color).changed();
+                                    changed |= edit_srgb_rgba(ui, &mut ci.base_color);
                                 }
                             });
                         });
@@ -5775,7 +5855,7 @@ impl KoiRustsuApp {
                                         if si == 2 {
                                             if let Some(c3) = cp.color_info.get_mut(3) {
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut c3.base_color).changed();
+                                                    changed |= edit_srgb_rgba(ui, &mut c3.base_color);
                                                 });
                                             }
                                         }
@@ -5787,7 +5867,7 @@ impl KoiRustsuApp {
                             if ci.pattern > 0 {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(format!("Pat {} #{}", ci_idx + 1, ci.pattern)).size(11.5));
-                                    changed |= ui.color_edit_button_rgba_unmultiplied(&mut ci.pattern_color).changed();
+                                    changed |= edit_srgb_rgba(ui, &mut ci.pattern_color);
                                     ui.label(RichText::new("W").size(11.0));
                                     changed |= ui.add(egui::DragValue::new(&mut ci.tiling[0]).speed(0.01).range(0.0..=1.0).fixed_decimals(2)).changed();
                                     ui.label(RichText::new("H").size(11.0));
@@ -5923,7 +6003,7 @@ impl KoiRustsuApp {
         ui.text_edit_singleline(&mut self.python_exe);
         ui.add_space(8.0);
         ui.label("Static Background Color:");
-        ui.color_edit_button_rgb(&mut self.static_bg_color);
+        edit_srgb_rgb(ui, &mut self.static_bg_color);
         ui.add_space(8.0);
         ui.checkbox(&mut self.show_camera_presets, "Show Camera 1-5 Overlay");
         ui.add_space(4.0);
@@ -6043,7 +6123,7 @@ impl KoiRustsuApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(feather_icon(
-                            egui::include_image!("../assets/icons/sliders.svg"),
+                            egui::include_image!("../assets/icons/feather/sliders.svg"),
                             14.0,
                             Color32::from_rgb(255, 110, 170),
                         ));
@@ -6097,7 +6177,7 @@ impl KoiRustsuApp {
                     // Accessories
                     ui.horizontal(|ui| {
                         ui.add(feather_icon(
-                            egui::include_image!("../assets/icons/eye.svg"),
+                            egui::include_image!("../assets/icons/feather/eye.svg"),
                             12.5,
                             Color32::from_rgb(165, 175, 198),
                         ));
@@ -6117,7 +6197,7 @@ impl KoiRustsuApp {
                     // Expression
                     ui.horizontal(|ui| {
                         ui.add(feather_icon(
-                            egui::include_image!("../assets/icons/smile.svg"),
+                            egui::include_image!("../assets/icons/feather/smile.svg"),
                             12.5,
                             Color32::from_rgb(165, 175, 198),
                         ));
@@ -6530,7 +6610,7 @@ impl KoiRustsuApp {
                     // Koikatsu Light Settings & Shading
                     ui.horizontal(|ui| {
                         ui.add(feather_icon(
-                            egui::include_image!("../assets/icons/sun.svg"),
+                            egui::include_image!("../assets/icons/feather/sun.svg"),
                             12.5,
                             Color32::from_rgb(165, 175, 198),
                         ));
@@ -6561,7 +6641,7 @@ impl KoiRustsuApp {
                     if ui
                         .add(egui::Button::image_and_text(
                             feather_icon(
-                                egui::include_image!("../assets/icons/rotate-ccw.svg"),
+                                egui::include_image!("../assets/icons/feather/rotate-ccw.svg"),
                                 12.0,
                                 Color32::from_rgb(200, 210, 230),
                             ),
@@ -6581,7 +6661,7 @@ impl KoiRustsuApp {
                     // Background
                     ui.horizontal(|ui| {
                         ui.add(feather_icon(
-                            egui::include_image!("../assets/icons/image.svg"),
+                            egui::include_image!("../assets/icons/feather/image.svg"),
                             12.5,
                             Color32::from_rgb(165, 175, 198),
                         ));
@@ -6595,7 +6675,7 @@ impl KoiRustsuApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .add(egui::Button::image(feather_icon(
-                                    egui::include_image!("../assets/icons/chevron-left.svg"),
+                                    egui::include_image!("../assets/icons/feather/chevron-left.svg"),
                                     13.0,
                                     Color32::WHITE,
                                 )))
@@ -6606,7 +6686,7 @@ impl KoiRustsuApp {
                             ui.label(format!("{:03} / {:03}", self.bg_index + 1, self.bg_paths.len()));
                             if ui
                                 .add(egui::Button::image(feather_icon(
-                                    egui::include_image!("../assets/icons/chevron-right.svg"),
+                                    egui::include_image!("../assets/icons/feather/chevron-right.svg"),
                                     13.0,
                                     Color32::WHITE,
                                 )))
@@ -6739,7 +6819,7 @@ impl KoiRustsuApp {
                                             .add(
                                                 egui::Button::image_and_text(
                                                     feather_icon(
-                                                        egui::include_image!("../assets/icons/camera.svg"),
+                                                        egui::include_image!("../assets/icons/feather/camera.svg"),
                                                         13.5,
                                                         Color32::from_rgb(220, 230, 248),
                                                     ),
@@ -7071,7 +7151,7 @@ impl KoiRustsuApp {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             let btn = egui::Button::image_and_text(
                                                 feather_icon(
-                                                    egui::include_image!("../assets/icons/camera.svg"),
+                                                    egui::include_image!("../assets/icons/feather/camera.svg"),
                                                     12.5,
                                                     Color32::WHITE,
                                                 ),
@@ -7103,7 +7183,7 @@ impl KoiRustsuApp {
                                                 }
                                             }
                                             let save_btn = egui::Button::image(feather_icon(
-                                                egui::include_image!("../assets/icons/save.svg"),
+                                                egui::include_image!("../assets/icons/feather/save.svg"),
                                                 12.5,
                                                 Color32::from_rgb(215, 225, 245),
                                             ))
@@ -7838,6 +7918,62 @@ impl eframe::App for KoiRustsuApp {
     }
 }
 
+fn srgb_to_linear_f32(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_f32(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Edit a Koikatsu sRGB `[f32; 4]` (0..1) color in egui without double-gamma shift.
+/// NEVER call `ui.color_edit_button_rgba_unmultiplied` directly on card sRGB colors because
+/// egui interprets `[f32; 4]` as LINEAR RGB while `renderer.rs` applies `srgb_to_linear` again!
+fn edit_srgb_rgba(ui: &mut egui::Ui, srgb: &mut [f32; 4]) -> bool {
+    let mut lin = [
+        srgb_to_linear_f32(srgb[0]),
+        srgb_to_linear_f32(srgb[1]),
+        srgb_to_linear_f32(srgb[2]),
+        srgb[3].clamp(0.0, 1.0),
+    ];
+    if ui.color_edit_button_rgba_unmultiplied(&mut lin).changed() {
+        srgb[0] = linear_to_srgb_f32(lin[0]);
+        srgb[1] = linear_to_srgb_f32(lin[1]);
+        srgb[2] = linear_to_srgb_f32(lin[2]);
+        srgb[3] = lin[3].clamp(0.0, 1.0);
+        true
+    } else {
+        false
+    }
+}
+
+/// Edit an sRGB `[f32; 3]` (0..1) color in egui without double-gamma shift.
+fn edit_srgb_rgb(ui: &mut egui::Ui, srgb: &mut [f32; 3]) -> bool {
+    let mut lin = [
+        srgb_to_linear_f32(srgb[0]),
+        srgb_to_linear_f32(srgb[1]),
+        srgb_to_linear_f32(srgb[2]),
+    ];
+    if ui.color_edit_button_rgb(&mut lin).changed() {
+        srgb[0] = linear_to_srgb_f32(lin[0]);
+        srgb[1] = linear_to_srgb_f32(lin[1]);
+        srgb[2] = linear_to_srgb_f32(lin[2]);
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AbmField {
     UniformScale,
@@ -7922,6 +8058,45 @@ fn set_abm_pair_value(
     }
 }
 
+fn draw_icon_collapsing_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    icon: egui::ImageSource<'static>,
+    title_color: Option<Color32>,
+    default_open: bool,
+    add_body: impl FnOnce(&mut egui::Ui),
+) {
+    let id = ui.make_persistent_id(format!("face_sec_{title}"));
+    let tint = title_color.unwrap_or(Color32::from_rgb(218, 224, 240));
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+    let header_res = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let toggle_res = state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+        let icon_res = ui.add(
+            egui::Image::new(icon)
+                .fit_to_exact_size(egui::vec2(15.0, 15.0))
+                .tint(tint)
+                .sense(egui::Sense::click()),
+        );
+        let mut rt = RichText::new(title).strong().size(12.5);
+        if let Some(c) = title_color {
+            rt = rt.color(c);
+        }
+        let lbl_res = ui.add(egui::Label::new(rt).selectable(false).sense(egui::Sense::click()));
+        if (icon_res.clicked() || lbl_res.clicked()) && !toggle_res.clicked() {
+            state.toggle(ui);
+        }
+        if icon_res.hovered() || lbl_res.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    });
+    state.show_body_indented(&header_res.response, ui, add_body);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7979,5 +8154,15 @@ mod tests {
         set_abm_pair_value(&mut abm, "cf_J_EarUp_L", "cf_J_EarUp_R", 0, 0, AbmField::UniformScale, 1.0);
         assert!((get_abm_bone_value(&abm, "cf_J_EarUp_L", 0, AbmField::UniformScale) - 1.0).abs() < 1e-6);
         assert!((get_abm_bone_value(&abm, "cf_J_EarUp_R", 0, AbmField::UniformScale) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn srgb_linear_color_picker_roundtrip_is_exact() {
+        // Yellow-orange sRGB (1.0, 0.72, 0.0) and blue (0.0, 0.45, 1.0) must roundtrip without double-gamma shift
+        for &c in &[0.0f32, 0.02, 0.04045, 0.15, 0.45, 0.72, 0.9, 1.0] {
+            let lin = srgb_to_linear_f32(c);
+            let back = linear_to_srgb_f32(lin);
+            assert!((back - c).abs() < 1e-5, "sRGB roundtrip mismatch for {c}: got {back}");
+        }
     }
 }

@@ -241,7 +241,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (wt.a < 0.08) {
             discard;
         }
-        let col = mix(mat.color2.rgb, mat.base_color.rgb, wt.r);
+        // t_main is uploaded as Rgba8UnormSrgb; decode mask & colors to sRGB to match Koikatsu create_eye_white blend
+        let mask = lin_to_srgb(wt.rgb).r;
+        let col_srgb = mix(lin_to_srgb(mat.color2.rgb), lin_to_srgb(mat.base_color.rgb), mask);
+        let col = srgb_to_lin(col_srgb);
         return vec4<f32>(apply_lut(col), wt.a * mat.base_color.a);
     }
 

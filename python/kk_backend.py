@@ -2897,7 +2897,8 @@ def _plan_texture_lookup(
         if (eff_mid and primary_zip)
         else (cache_dir / "textures")
     )
-    cached_p = _find_cached_tex(tex_dir, tname)
+    force_png = tex_col == "ThumbTex"
+    cached_p = _find_cached_tex(tex_dir, tname, force_png=force_png)
     if cached_p:
         with _CACHE_LOCK:
             _TEX_ITEM_CACHE[tcache_key] = cached_p
@@ -2912,6 +2913,7 @@ def _plan_texture_lookup(
             "primary_zip": primary_zip,
             "tex_col": tex_col,
             "tag": tag,
+            "force_png": force_png,
             "bundle_key": (primary_zip or "", _normalize_ab_rel(ab_rel)),
         },
     )
@@ -2930,14 +2932,15 @@ def _extract_planned_texture(
     primary_zip = plan["primary_zip"]
     tex_col = plan["tex_col"]
     tag = plan["tag"]
+    force_png = bool(plan.get("force_png", False))
 
-    cached_p = _find_cached_tex(tex_dir, tname)
+    cached_p = _find_cached_tex(tex_dir, tname, force_png=force_png)
     if cached_p:
         with _CACHE_LOCK:
             _TEX_ITEM_CACHE[tcache_key] = cached_p
         return cached_p
     for env in iter_candidate_bundles(ab_rel, abdata, mod_catalog, primary_zip=primary_zip):
-        found = find_texture_in_env(env, tname, tex_dir)
+        found = find_texture_in_env(env, tname, tex_dir, force_png=force_png)
         if found:
             with _CACHE_LOCK:
                 _TEX_ITEM_CACHE[tcache_key] = found

@@ -452,77 +452,89 @@ impl ItemPickerState {
 
         let cur_label = self.label_for(cat_no, current_id, current_mod_id);
 
+        let max_win_size = ctx.screen_rect().size() * 0.90;
+
         egui::Window::new(target.title())
-            .id(egui::Id::new("koirustsu_item_picker_window"))
+            .id(egui::Id::new("koirustsu_item_picker_v3"))
             .open(&mut keep_open)
             .movable(true)
             .resizable(true)
             .collapsible(false)
-            .default_size(Vec2::new(350.0, 500.0))
-            .min_width(250.0)
-            .min_height(300.0)
+            .constrain(true)
+            .default_pos(egui::pos2(360.0, 72.0))
+            .default_size(Vec2::new(360.0, 480.0))
+            .min_width(260.0)
+            .min_height(280.0)
+            .max_size(max_win_size)
             .show(ctx, |ui| {
-                // Top navigation row: Random + Prev / Current Name / Next
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("Random").size(11.0)).min_size(Vec2::new(54.0, 22.0)))
-                        .clicked()
-                        && !filtered_indices.is_empty()
-                    {
-                        let r = self.next_rand() % filtered_indices.len();
-                        let it = &items_snapshot[filtered_indices[r]];
-                        selection = Some(PickerSelection {
-                            target,
-                            item_id: it.id,
-                            mod_ref: it.to_mod_ref(),
+                // Top navigation row: Random + Prev / Current Name / Next (strictly bounded so window never auto-expands)
+                let top_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(top_w, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Random").size(11.0)).min_size(Vec2::new(54.0, 22.0)))
+                            .clicked()
+                            && !filtered_indices.is_empty()
+                        {
+                            let r = self.next_rand() % filtered_indices.len();
+                            let it = &items_snapshot[filtered_indices[r]];
+                            selection = Some(PickerSelection {
+                                target,
+                                item_id: it.id,
+                                mod_ref: it.to_mod_ref(),
+                            });
+                        }
+                        if ui.add(egui::Button::new("◀").min_size(Vec2::new(22.0, 22.0))).clicked()
+                            && !filtered_indices.is_empty()
+                        {
+                            let cur_pos = filtered_indices
+                                .iter()
+                                .position(|&idx| {
+                                    let it = &items_snapshot[idx];
+                                    it.id == current_id && it.mod_id.as_deref() == current_mod_id
+                                })
+                                .unwrap_or(0);
+                            let prev_pos = if cur_pos == 0 {
+                                filtered_indices.len() - 1
+                            } else {
+                                cur_pos - 1
+                            };
+                            let it = &items_snapshot[filtered_indices[prev_pos]];
+                            selection = Some(PickerSelection {
+                                target,
+                                item_id: it.id,
+                                mod_ref: it.to_mod_ref(),
+                            });
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new("▶").min_size(Vec2::new(22.0, 22.0))).clicked()
+                                && !filtered_indices.is_empty()
+                            {
+                                let cur_pos = filtered_indices
+                                    .iter()
+                                    .position(|&idx| {
+                                        let it = &items_snapshot[idx];
+                                        it.id == current_id && it.mod_id.as_deref() == current_mod_id
+                                    })
+                                    .unwrap_or(0);
+                                let next_pos = (cur_pos + 1) % filtered_indices.len();
+                                let it = &items_snapshot[filtered_indices[next_pos]];
+                                selection = Some(PickerSelection {
+                                    target,
+                                    item_id: it.id,
+                                    mod_ref: it.to_mod_ref(),
+                                });
+                            }
+                            let name_w = (ui.available_width() - 4.0).max(40.0);
+                            ui.add_sized(
+                                [name_w, 22.0],
+                                egui::Label::new(RichText::new(&cur_label).strong().size(11.5)).truncate(),
+                            );
                         });
-                    }
-                    if ui.add(egui::Button::new("◀").min_size(Vec2::new(22.0, 22.0))).clicked()
-                        && !filtered_indices.is_empty()
-                    {
-                        let cur_pos = filtered_indices
-                            .iter()
-                            .position(|&idx| {
-                                let it = &items_snapshot[idx];
-                                it.id == current_id && it.mod_id.as_deref() == current_mod_id
-                            })
-                            .unwrap_or(0);
-                        let prev_pos = if cur_pos == 0 {
-                            filtered_indices.len() - 1
-                        } else {
-                            cur_pos - 1
-                        };
-                        let it = &items_snapshot[filtered_indices[prev_pos]];
-                        selection = Some(PickerSelection {
-                            target,
-                            item_id: it.id,
-                            mod_ref: it.to_mod_ref(),
-                        });
-                    }
-                    let name_w = (ui.available_width() - 28.0).max(60.0);
-                    ui.add_sized(
-                        [name_w, 22.0],
-                        egui::Label::new(RichText::new(&cur_label).strong().size(11.5)).truncate(),
-                    );
-                    if ui.add(egui::Button::new("▶").min_size(Vec2::new(22.0, 22.0))).clicked()
-                        && !filtered_indices.is_empty()
-                    {
-                        let cur_pos = filtered_indices
-                            .iter()
-                            .position(|&idx| {
-                                let it = &items_snapshot[idx];
-                                it.id == current_id && it.mod_id.as_deref() == current_mod_id
-                            })
-                            .unwrap_or(0);
-                        let next_pos = (cur_pos + 1) % filtered_indices.len();
-                        let it = &items_snapshot[filtered_indices[next_pos]];
-                        selection = Some(PickerSelection {
-                            target,
-                            item_id: it.id,
-                            mod_ref: it.to_mod_ref(),
-                        });
-                    }
-                });
+                    },
+                );
 
                 if let Some(info) = &self.info_banner {
                     ui.add_space(2.0);
@@ -537,12 +549,61 @@ impl ItemPickerState {
 
                 ui.add_space(4.0);
 
-                // Reserve bottom bar height (~58px) for Search + Displaying controls
-                let grid_h = (ui.available_height() - 60.0).max(120.0);
-                let avail_w = (ui.available_width() - 12.0).max(180.0);
+                // Pin bottom Search + Displaying bar BEFORE the ScrollArea so it never pushes Window height
+                egui::TopBottomPanel::bottom("item_picker_bottom_bar")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(true)
+                    .show_inside(ui, |ui| {
+                        ui.add_space(4.0);
+                        let bot_w = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(bot_w, 22.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(Vec2::new(46.0, 20.0)))
+                                    .clicked()
+                                {
+                                    self.search_query.clear();
+                                }
+                                let input_w = (ui.available_width() - 6.0).max(60.0);
+                                ui.add_sized(
+                                    [input_w, 20.0],
+                                    egui::TextEdit::singleline(&mut self.search_query).hint_text("Search..."),
+                                );
+                            },
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Displaying:").size(11.0));
+                            egui::ComboBox::from_id_salt("item_picker_display_mode")
+                                .selected_text(self.display_mode.label())
+                                .width(135.0)
+                                .show_ui(ui, |ui| {
+                                    for mode in [
+                                        PickerDisplayMode::FilteredList,
+                                        PickerDisplayMode::FavoritesOnly,
+                                        PickerDisplayMode::HiddenOnly,
+                                        PickerDisplayMode::AllItems,
+                                    ] {
+                                        ui.selectable_value(&mut self.display_mode, mode, mode.label());
+                                    }
+                                });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}/{}", filtered_indices.len(), items_snapshot.len()))
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(150, 160, 180)),
+                                );
+                            });
+                        });
+                    });
+
+                let grid_h = (ui.available_height() - 4.0).max(80.0);
+                let avail_w = (ui.available_width() - 16.0).max(160.0);
                 let spacing = 6.0;
                 let cols = ((avail_w + spacing) / 92.0).floor().clamp(2.0, 8.0) as usize;
-                let tile_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor().max(64.0);
+                let tile_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor().max(60.0);
                 let tile_h = tile_w + 18.0;
                 let num_rows = (filtered_indices.len() + cols - 1) / cols;
 
@@ -551,6 +612,7 @@ impl ItemPickerState {
 
                 egui::ScrollArea::vertical()
                     .id_salt(("item_picker_scroll", cat_no))
+                    .max_width(avail_w + 16.0)
                     .max_height(grid_h)
                     .auto_shrink([false, false])
                     .show_rows(ui, tile_h + spacing, num_rows, |ui, row_range| {
@@ -798,46 +860,6 @@ impl ItemPickerState {
                     }
                     prefs_dirty = true;
                 }
-
-                ui.add_space(4.0);
-                ui.separator();
-
-                // Bottom Search + Reset row
-                ui.horizontal(|ui| {
-                    let input_w = (ui.available_width() - 54.0).max(80.0);
-                    ui.add_sized(
-                        [input_w, 20.0],
-                        egui::TextEdit::singleline(&mut self.search_query).hint_text("Search..."),
-                    );
-                    if ui.add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(Vec2::new(46.0, 20.0))).clicked() {
-                        self.search_query.clear();
-                    }
-                });
-
-                // Bottom Displaying filter row
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Displaying:").size(11.0));
-                    egui::ComboBox::from_id_salt("item_picker_display_mode")
-                        .selected_text(self.display_mode.label())
-                        .width(135.0)
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                PickerDisplayMode::FilteredList,
-                                PickerDisplayMode::FavoritesOnly,
-                                PickerDisplayMode::HiddenOnly,
-                                PickerDisplayMode::AllItems,
-                            ] {
-                                ui.selectable_value(&mut self.display_mode, mode, mode.label());
-                            }
-                        });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{}/{}", filtered_indices.len(), items_snapshot.len()))
-                                .size(10.5)
-                                .color(Color32::from_rgb(150, 160, 180)),
-                        );
-                    });
-                });
             });
 
         if prefs_dirty {

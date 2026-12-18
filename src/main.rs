@@ -25,8 +25,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("koiRUSTsu — Koikatsu 3D Character Card Viewer")
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([960.0, 620.0]),
+            .with_inner_size([1280.0, 720.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_maximized(true),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
