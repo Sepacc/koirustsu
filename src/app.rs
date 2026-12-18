@@ -8074,11 +8074,11 @@ fn draw_icon_collapsing_section(
         default_open,
     );
     let header_res = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
         let toggle_res = state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
         let icon_res = ui.add(
             egui::Image::new(icon)
-                .fit_to_exact_size(egui::vec2(15.0, 15.0))
+                .fit_to_exact_size(egui::vec2(18.0, 18.0))
                 .tint(tint)
                 .sense(egui::Sense::click()),
         );
