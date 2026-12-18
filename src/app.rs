@@ -66,6 +66,7 @@ pub(crate) struct AppConfig {
     pub reset_outfit_on_card_switch: bool,
     pub advanced_costumes: bool,
     pub advanced_filters: bool,
+    pub advanced_chara_edit: bool,
     pub show_card_meta_badges: bool,
     pub enable_breast_physics: bool,
     pub enable_hair_physics: bool,
@@ -105,6 +106,7 @@ impl Default for AppConfig {
             reset_outfit_on_card_switch: true,
             advanced_costumes: false,
             advanced_filters: false,
+            advanced_chara_edit: false,
             show_card_meta_badges: false,
             enable_breast_physics: true,
             enable_hair_physics: true,
@@ -511,6 +513,7 @@ pub struct KoiRustsuApp {
     quick_tag_input: String,
     advanced_costumes: bool,
     advanced_filters: bool,
+    advanced_chara_edit: bool,
     advanced_costume_modal: Option<AdvancedCostumeModal>,
     copy_clothes_modal: Option<CopyClothesModal>,
     copy_accessories_modal: Option<CopyAccessoriesModal>,
@@ -556,9 +559,19 @@ pub struct KoiRustsuApp {
     config_brow_through_hair: bool,
     config_eyes_through_hair: bool,
     pushup_ui_is_top: bool,
+    head_type_options: Vec<(i32, String)>,
+    face_detail_options: Vec<(i32, String)>,
+    eyebrow_options: Vec<(i32, String)>,
     eyeline_up_options: Vec<(i32, String)>,
     eyeline_down_options: Vec<(i32, String)>,
     eyeline_catalog_loaded: bool,
+    abm_side_sel: HashMap<&'static str, u8>,
+    item_picker: crate::item_picker::ItemPickerState,
+    iris_edit_side: u8,
+    eye_overlay_per_outfit: bool,
+    eye_over_side: u8,
+    eye_under_side: u8,
+    overlay_preview_cache: HashMap<String, egui::TextureHandle>,
     uncensor_override: Option<String>,
     available_uncensors: Vec<crate::backend::UncensorEntry>,
 
@@ -848,7 +861,7 @@ impl KoiRustsuApp {
             abdata_dir: default_abdata,
             python_exe,
             script_path,
-            cache_dir,
+            cache_dir: cache_dir.clone(),
             config_path: config_path.clone(),
             last_saved_config: cfg.clone(),
             config_dirty_since: None,
@@ -861,6 +874,7 @@ impl KoiRustsuApp {
             quick_tag_input: String::new(),
             advanced_costumes: cfg.advanced_costumes,
             advanced_filters: cfg.advanced_filters,
+            advanced_chara_edit: cfg.advanced_chara_edit,
             advanced_costume_modal: None,
             copy_clothes_modal: None,
             copy_accessories_modal: None,
@@ -890,9 +904,19 @@ impl KoiRustsuApp {
             config_brow_through_hair: cfg.config_brow_through_hair,
             config_eyes_through_hair: cfg.config_eyes_through_hair,
             pushup_ui_is_top: init_pushup_top,
+            head_type_options: Vec::new(),
+            face_detail_options: Vec::new(),
+            eyebrow_options: Vec::new(),
             eyeline_up_options: Vec::new(),
             eyeline_down_options: Vec::new(),
             eyeline_catalog_loaded: false,
+            abm_side_sel: HashMap::new(),
+            item_picker: crate::item_picker::ItemPickerState::new(&cache_dir),
+            iris_edit_side: 0,
+            eye_overlay_per_outfit: false,
+            eye_over_side: 0,
+            eye_under_side: 0,
+            overlay_preview_cache: HashMap::new(),
             uncensor_override: None,
             available_uncensors: Vec::new(),
             light_xy: cfg.light_xy,
@@ -979,6 +1003,7 @@ impl KoiRustsuApp {
             reset_outfit_on_card_switch: self.reset_outfit_on_card_switch,
             advanced_costumes: self.advanced_costumes,
             advanced_filters: self.advanced_filters,
+            advanced_chara_edit: self.advanced_chara_edit,
             show_card_meta_badges: self.card_browser.show_card_meta_badges,
             enable_breast_physics: self.enable_breast_physics,
             enable_hair_physics: self.enable_hair_physics,
@@ -1018,6 +1043,7 @@ impl KoiRustsuApp {
         self.reset_outfit_on_card_switch = cfg.reset_outfit_on_card_switch;
         self.advanced_costumes = cfg.advanced_costumes;
         self.advanced_filters = cfg.advanced_filters;
+        self.advanced_chara_edit = cfg.advanced_chara_edit;
         self.card_browser.show_card_meta_badges = cfg.show_card_meta_badges;
         self.enable_breast_physics = cfg.enable_breast_physics;
         self.enable_hair_physics = cfg.enable_hair_physics;
@@ -1728,7 +1754,10 @@ impl KoiRustsuApp {
                     }
                 }
                 BackendMsg::TextureReady { seq: _, key, path } => {
-                    if let Some(rig) = &mut self.rig {
+                    if key.starts_with("picker_thumb:") {
+                        self.item_picker.on_thumb_ready(ctx, key, path);
+                        ctx.request_repaint();
+                    } else if let Some(rig) = &mut self.rig {
                         if let Some(p) = path {
                             rig.face_textures.insert(key, p);
                         } else {
@@ -4165,17 +4194,264 @@ impl KoiRustsuApp {
             list.sort_by_key(|(id, _)| *id);
             list
         };
+        self.head_type_options = parse_cat("100");
+        self.face_detail_options = parse_cat("400");
+        self.eyebrow_options = parse_cat("406");
         self.eyeline_up_options = parse_cat("412");
         self.eyeline_down_options = parse_cat("413");
-        self.eyeline_catalog_loaded = !self.eyeline_up_options.is_empty() || !self.eyeline_down_options.is_empty();
+        self.eyeline_catalog_loaded = !self.eyeline_up_options.is_empty()
+            || !self.eyeline_down_options.is_empty()
+            || !self.eyebrow_options.is_empty();
+    }
+
+    fn current_picker_item_info(&self, target: crate::item_picker::ItemPickerTarget) -> (i32, Option<String>) {
+        use crate::item_picker::ItemPickerTarget as T;
+        let f = &self.card.custom.face;
+        let find_uar = |suffix: &str| -> Option<String> {
+            self.card
+                .uar_info
+                .iter()
+                .find(|u| u.property.ends_with(suffix))
+                .map(|u| u.mod_id.clone())
+        };
+        match target {
+            T::HeadType => (f.head_id, find_uar("headId")),
+            T::FaceDetail => (f.detail_id, find_uar("detailId")),
+            T::Eyebrow => (f.eyebrow_id, find_uar("eyebrowId")),
+            T::EyelineUp => (f.eyeline_up_id, find_uar("eyelineUpId")),
+            T::EyelineDown => (f.eyeline_down_id, find_uar("eyelineDownId")),
+            T::Sclera => (f.white_id, find_uar("whiteId")),
+            T::HighlightUp => (f.hl_up_id, find_uar("hlUpId")),
+            T::HighlightDown => (f.hl_down_id, find_uar("hlDownId")),
+            T::EyeType(side) => {
+                let idx = if side == 2 { 1 } else { 0 };
+                (f.pupil[idx].id, find_uar(if idx == 0 { "pupil.0.id" } else { "pupil.1.id" }))
+            }
+            T::EyeGradient(side) => {
+                let idx = if side == 2 { 1 } else { 0 };
+                (
+                    f.pupil[idx].grad_mask_id,
+                    find_uar(if idx == 0 { "pupil.0.gradMaskId" } else { "pupil.1.gradMaskId" }),
+                )
+            }
+            T::Nose => (f.nose_id, find_uar("noseId")),
+            T::LipLine => (f.lip_line_id, find_uar("lipLineId")),
+            T::Mole => (f.mole_id, find_uar("moleId")),
+            T::Eyeshadow => (f.eyeshadow_id, find_uar("eyeshadowId")),
+            T::Cheek => (f.cheek_id, find_uar("cheekId")),
+            T::Lip => (f.lip_id, find_uar("lipId")),
+            T::FacePaint(slot) => {
+                let s = slot.min(1);
+                (f.paint_id[s], find_uar(if s == 0 { "paintId.0" } else { "paintId.1" }))
+            }
+        }
+    }
+
+    fn apply_item_picker_selection(&mut self, sel: crate::item_picker::PickerSelection) {
+        use crate::item_picker::ItemPickerTarget as T;
+        let id = sel.item_id;
+        let mod_ref = sel.mod_ref;
+
+        let set_tex = |app: &mut Self, key: &str, cat_no: i32, item_id: i32, col: &str, mref: Option<crate::backend::ModSlotRef>, clear_on_zero: bool| {
+            if clear_on_zero && item_id == 0 && mref.is_none() {
+                if let Some(rig) = &mut app.rig {
+                    rig.face_textures.remove(key);
+                }
+            } else if app.abdata_dir.exists() && app.rig.is_some() {
+                app.request_seq += 1;
+                app.backend.send_texture(app.request_seq, key, cat_no, item_id, col, mref);
+            } else {
+                app.trigger_backend_extract();
+            }
+        };
+
+        match sel.target {
+            T::HeadType => {
+                self.card.custom.face.head_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("headId"));
+                self.trigger_backend_extract();
+            }
+            T::FaceDetail => {
+                self.card.custom.face.detail_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("detailId"));
+                set_tex(self, "face_detail", 400, id, "LineMask", mod_ref, true);
+            }
+            T::Eyebrow => {
+                self.card.custom.face.eyebrow_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("eyebrowId"));
+                set_tex(self, "eyebrow", 406, id, "EyebrowTex", mod_ref, false);
+            }
+            T::EyelineUp => {
+                self.card.custom.face.eyeline_up_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("eyelineUpId"));
+                set_tex(self, "eyeline_up", 412, id, "EyelineUpTex", mod_ref.clone(), false);
+                set_tex(self, "eyeline_shadow", 412, id, "EyelineShadowTex", mod_ref, false);
+            }
+            T::EyelineDown => {
+                self.card.custom.face.eyeline_down_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("eyelineDownId"));
+                set_tex(self, "eyeline_down", 413, id, "EyelineDownTex", mod_ref, false);
+            }
+            T::Sclera => {
+                self.card.custom.face.white_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("whiteId"));
+                set_tex(self, "white", 407, id, "EyeWhiteTex", mod_ref, false);
+            }
+            T::HighlightUp => {
+                self.card.custom.face.hl_up_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("hlUpId"));
+                set_tex(self, "hl_up", 410, id, "EyeHiUpTex", mod_ref, true);
+            }
+            T::HighlightDown => {
+                self.card.custom.face.hl_down_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("hlDownId"));
+                set_tex(self, "hl_down", 411, id, "EyeHiDownTex", mod_ref, true);
+            }
+            T::EyeType(side) => {
+                if side == 0 || side == 1 {
+                    self.card.custom.face.pupil[0].id = id;
+                    self.card.uar_info.retain(|u| !u.property.ends_with("pupil.0.id"));
+                    set_tex(self, "eye_l", 408, id, "EyeTex", mod_ref.clone(), false);
+                }
+                if side == 0 || side == 2 {
+                    self.card.custom.face.pupil[1].id = id;
+                    self.card.uar_info.retain(|u| !u.property.ends_with("pupil.1.id"));
+                    set_tex(self, "eye_r", 408, id, "EyeTex", mod_ref, false);
+                }
+            }
+            T::EyeGradient(side) => {
+                if side == 0 || side == 1 {
+                    self.card.custom.face.pupil[0].grad_mask_id = id;
+                    self.card.uar_info.retain(|u| !u.property.ends_with("pupil.0.gradMaskId"));
+                    set_tex(self, "eye_grad_l", 409, id, "ColorMaskTex", mod_ref.clone(), false);
+                }
+                if side == 0 || side == 2 {
+                    self.card.custom.face.pupil[1].grad_mask_id = id;
+                    self.card.uar_info.retain(|u| !u.property.ends_with("pupil.1.gradMaskId"));
+                    set_tex(self, "eye_grad_r", 409, id, "ColorMaskTex", mod_ref, false);
+                }
+            }
+            T::Nose => {
+                self.card.custom.face.nose_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("noseId"));
+                let clear = id == 4; // cat 414: id 4 is "None"
+                if clear && mod_ref.is_none() {
+                    if let Some(rig) = &mut self.rig {
+                        rig.face_textures.remove("nose");
+                    }
+                } else {
+                    set_tex(self, "nose", 414, id, "NoseTex", mod_ref, false);
+                }
+            }
+            T::LipLine => {
+                self.card.custom.face.lip_line_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("lipLineId"));
+                set_tex(self, "lip_line", 404, id, "LiplineTex", mod_ref, true);
+            }
+            T::Mole => {
+                self.card.custom.face.mole_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("moleId"));
+                set_tex(self, "mole", 415, id, "MoleTex", mod_ref, true);
+            }
+            T::Eyeshadow => {
+                self.card.custom.face.eyeshadow_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("eyeshadowId"));
+                set_tex(self, "eyeshadow", 401, id, "EyeshadowTex", mod_ref, true);
+            }
+            T::Cheek => {
+                self.card.custom.face.cheek_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("cheekId"));
+                set_tex(self, "cheek", 402, id, "CheekTex", mod_ref, true);
+            }
+            T::Lip => {
+                self.card.custom.face.lip_id = id;
+                self.card.uar_info.retain(|u| !u.property.ends_with("lipId"));
+                set_tex(self, "lip", 403, id, "LipTex", mod_ref, true);
+            }
+            T::FacePaint(slot) => {
+                let s = slot.min(1);
+                self.card.custom.face.paint_id[s] = id;
+                let suf = if s == 0 { "paintId.0" } else { "paintId.1" };
+                self.card.uar_info.retain(|u| !u.property.ends_with(suf));
+                let tex_key = if s == 0 { "face_paint_0" } else { "face_paint_1" };
+                set_tex(self, tex_key, 405, id, "PaintTex", mod_ref, true);
+            }
+        }
+
+        if !self.is_loading_assets {
+            self.loaded_card.custom.face = self.card.custom.face.clone();
+        }
+        self.mesh_dirty = true;
+    }
+
+    fn draw_item_picker_window(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.item_picker.active_target else {
+            return;
+        };
+        self.item_picker.ensure_loaded(&self.cache_dir);
+        let (cur_id, cur_mod) = self.current_picker_item_info(target);
+        let (sel, thumb_reqs) = self.item_picker.draw_window(ctx, cur_id, cur_mod.as_deref());
+        for tr in thumb_reqs {
+            if self.abdata_dir.exists() {
+                self.request_seq += 1;
+                self.backend
+                    .send_texture(self.request_seq, &tr.cache_key, tr.cat_no, tr.item_id, "ThumbTex", tr.mod_ref);
+            }
+        }
+        if let Some(s) = sel {
+            self.apply_item_picker_selection(s);
+        }
+    }
+
+    fn ksox_overlay_path(&self, key: &str) -> Option<String> {
+        self.card
+            .ksox_coord_cached_paths
+            .get(&(self.coord_idx, key.to_string()))
+            .or_else(|| self.card.ksox_cached_paths.get(key))
+            .cloned()
+    }
+
+    fn set_ksox_overlay_paths(&mut self, keys: &[&str], path: Option<String>) {
+        for &k in keys {
+            if self.eye_overlay_per_outfit {
+                if let Some(p) = &path {
+                    self.card.ksox_coord_cached_paths.insert((self.coord_idx, k.to_string()), p.clone());
+                } else {
+                    self.card.ksox_coord_cached_paths.remove(&(self.coord_idx, k.to_string()));
+                }
+            } else {
+                if let Some(p) = &path {
+                    self.card.ksox_cached_paths.insert(k.to_string(), p.clone());
+                } else {
+                    self.card.ksox_cached_paths.remove(k);
+                    self.card.ksox_coord_cached_paths.remove(&(self.coord_idx, k.to_string()));
+                }
+            }
+            self.overlay_preview_cache.remove(k);
+        }
+        if !self.is_loading_assets {
+            self.loaded_card.ksox_cached_paths = self.card.ksox_cached_paths.clone();
+            self.loaded_card.ksox_coord_cached_paths = self.card.ksox_coord_cached_paths.clone();
+        }
+        self.mesh_dirty = true;
     }
 
     fn draw_face_tab(&mut self, ui: &mut egui::Ui) {
+        use crate::item_picker::ItemPickerTarget as PT;
         self.ensure_eyeline_catalog_loaded();
+        self.item_picker.ensure_loaded(&self.cache_dir);
         ui.label(RichText::new("Face & Eyes Parameters").strong().size(14.5));
         let mut face_changed = false;
-        let mut eyeline_up_changed: Option<i32> = None;
-        let mut eyeline_down_changed: Option<i32> = None;
+        let mut abm_changed = false;
+        let mut hair_or_body_changed = false;
+        let mut picker_to_open: Option<PT> = None;
+        let mut copy_eye_lr: Option<(usize, usize)> = None; // (src, dst)
+        let mut overlay_action: Option<(Vec<&'static str>, u8)> = None; // (keys, 0=load, 1=clear, 2=export)
+
+        let adv_color = Color32::from_rgb(245, 200, 100);
+        let coord_idx = self.coord_idx;
+        let show_adv = self.advanced_chara_edit;
+        let active_picker = self.item_picker.active_target;
 
         // Helper for Koikatsu-style 0..100 integer slider (SliderUnlocker-safe, never clamps out-of-range!) + Reset button
         let draw_kk_shape_slider = |ui: &mut egui::Ui, label: &str, val: &mut f32, default_v: f32| -> bool {
@@ -4183,7 +4459,10 @@ impl KoiRustsuApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).size(11.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0))).clicked() {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0)))
+                        .clicked()
+                    {
                         *val = default_v;
                         ch = true;
                     }
@@ -4203,9 +4482,394 @@ impl KoiRustsuApp {
             ch
         };
 
+        // Helper for KKABMX yellow-text slider (100 = 1.0, SliderUnlocker-safe) + Reset button
+        let draw_abm_single_slider = |ui: &mut egui::Ui,
+                                      label: &str,
+                                      abm: &mut HashMap<String, Vec<crate::card::AbmBoneModifier>>,
+                                      bone: &str,
+                                      field: AbmField|
+         -> bool {
+            let mut cur = get_abm_bone_value(abm, bone, coord_idx, field);
+            let mut ch = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(11.5).color(adv_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0)))
+                        .clicked()
+                    {
+                        cur = 1.0;
+                        ch = true;
+                    }
+                    let mut pct = (cur * 100.0).round() as i32;
+                    let lo = pct.min(0);
+                    let hi = pct.max(200);
+                    let slider_range = if pct < 0 || pct > 200 { lo..=hi } else { 0..=200 };
+                    if ui
+                        .add(egui::Slider::new(&mut pct, slider_range).clamping(egui::SliderClamping::Never))
+                        .changed()
+                    {
+                        cur = pct as f32 / 100.0;
+                        ch = true;
+                    }
+                });
+            });
+            if ch {
+                set_abm_bone_value(abm, bone, coord_idx, field, cur);
+            }
+            ch
+        };
+
+        let draw_abm_side_row = |ui: &mut egui::Ui, side_map: &mut HashMap<&'static str, u8>, key: &'static str| -> u8 {
+            let side = side_map.entry(key).or_insert(0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Side to edit").size(11.0).color(adv_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.radio_value(side, 2, "Right");
+                    ui.radio_value(side, 1, "Left");
+                    ui.radio_value(side, 0, "Both");
+                });
+            });
+            *side
+        };
+
+        let draw_abm_pair_slider = |ui: &mut egui::Ui,
+                                    label: &str,
+                                    abm: &mut HashMap<String, Vec<crate::card::AbmBoneModifier>>,
+                                    bone_l: &str,
+                                    bone_r: &str,
+                                    side: u8,
+                                    field: AbmField|
+         -> bool {
+            let mut cur = get_abm_pair_value(abm, bone_l, bone_r, coord_idx, side, field);
+            let mut ch = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(11.5).color(adv_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0)))
+                        .clicked()
+                    {
+                        cur = 1.0;
+                        ch = true;
+                    }
+                    let mut pct = (cur * 100.0).round() as i32;
+                    let lo = pct.min(0);
+                    let hi = pct.max(200);
+                    let slider_range = if pct < 0 || pct > 200 { lo..=hi } else { 0..=200 };
+                    if ui
+                        .add(egui::Slider::new(&mut pct, slider_range).clamping(egui::SliderClamping::Never))
+                        .changed()
+                    {
+                        cur = pct as f32 / 100.0;
+                        ch = true;
+                    }
+                });
+            });
+            if ch {
+                set_abm_pair_value(abm, bone_l, bone_r, coord_idx, side, field, cur);
+            }
+            ch
+        };
+
+        // Helper for Koikatsu-style Item Picker button row
+        let draw_picker_row = |ui: &mut egui::Ui, label: &str, target: PT, current_name: &str| -> bool {
+            let is_open = active_picker == Some(target);
+            let mut clicked = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(11.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = egui::Button::new(
+                        RichText::new(format!("{current_name} ▸")).size(11.0).color(if is_open {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(220, 226, 240)
+                        }),
+                    )
+                    .fill(if is_open {
+                        Color32::from_rgb(190, 65, 125)
+                    } else {
+                        Color32::from_rgb(38, 44, 60)
+                    })
+                    .min_size(egui::vec2(140.0, 20.0));
+                    if ui.add(btn).clicked() {
+                        clicked = true;
+                    }
+                });
+            });
+            clicked
+        };
+
+        let head_lbl = self.item_picker.label_for(100, self.card.custom.face.head_id, None);
+        let detail_lbl = self.item_picker.label_for(400, self.card.custom.face.detail_id, None);
+        let brow_lbl = self.item_picker.label_for(406, self.card.custom.face.eyebrow_id, None);
+        let el_up_lbl = self.item_picker.label_for(412, self.card.custom.face.eyeline_up_id, None);
+        let el_dn_lbl = self.item_picker.label_for(413, self.card.custom.face.eyeline_down_id, None);
+        let sclera_lbl = self.item_picker.label_for(407, self.card.custom.face.white_id, None);
+        let hl_up_lbl = self.item_picker.label_for(410, self.card.custom.face.hl_up_id, None);
+        let hl_dn_lbl = self.item_picker.label_for(411, self.card.custom.face.hl_down_id, None);
+        let iris_idx = if self.iris_edit_side == 2 { 1 } else { 0 };
+        let eye_type_lbl = self.item_picker.label_for(408, self.card.custom.face.pupil[iris_idx].id, None);
+        let eye_grad_lbl = self.item_picker.label_for(409, self.card.custom.face.pupil[iris_idx].grad_mask_id, None);
+        let nose_lbl = self.item_picker.label_for(414, self.card.custom.face.nose_id, None);
+        let lipline_lbl = self.item_picker.label_for(404, self.card.custom.face.lip_line_id, None);
+        let mole_lbl = self.item_picker.label_for(415, self.card.custom.face.mole_id, None);
+        let eyeshadow_lbl = self.item_picker.label_for(401, self.card.custom.face.eyeshadow_id, None);
+        let cheek_lbl = self.item_picker.label_for(402, self.card.custom.face.cheek_id, None);
+        let lip_lbl = self.item_picker.label_for(403, self.card.custom.face.lip_id, None);
+        let paint0_lbl = self.item_picker.label_for(405, self.card.custom.face.paint_id[0], None);
+        let paint1_lbl = self.item_picker.label_for(405, self.card.custom.face.paint_id[1], None);
+
+        // Pre-fetch KSOX overlay paths for section 12
+        let eye_over_key = match self.eye_over_side {
+            1 => "eyeoverl",
+            2 => "eyeoverr",
+            _ => "eyeover",
+        };
+        let eye_under_key = match self.eye_under_side {
+            1 => "eyeunderl",
+            2 => "eyeunderr",
+            _ => "eyeunder",
+        };
+        let ksox_eye_over_p = self.ksox_overlay_path(eye_over_key).or_else(|| self.ksox_overlay_path("eyeover"));
+        let ksox_eye_under_p = self.ksox_overlay_path(eye_under_key).or_else(|| self.ksox_overlay_path("eyeunder"));
+        let ksox_lash_p = self.ksox_overlay_path("eyelineover");
+        let ksox_brow_p = self.ksox_overlay_path("eyebrowover");
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // === Koikatsu Eyes Section (exact match to Koikatsu Eyes tab) ===
-            egui::CollapsingHeader::new(RichText::new("Eyes (Koikatsu)").strong().size(13.0))
+            // === 1. General (matches Koikatsu General tab) ===
+            egui::CollapsingHeader::new(RichText::new("General").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    if draw_picker_row(ui, "Face Type", PT::HeadType, &head_lbl) {
+                        picker_to_open = Some(PT::HeadType);
+                    }
+                    if ui
+                        .add_sized([ui.available_width().min(260.0), 22.0], egui::Button::new(RichText::new("Reset Face Type To Default Face").size(11.0)))
+                        .clicked()
+                    {
+                        for v in &mut self.card.custom.face.shape_value_face {
+                            *v = 0.5;
+                        }
+                        face_changed = true;
+                    }
+                    ui.add_space(3.0);
+                    for idx in 0..=5 {
+                        if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                            face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if draw_picker_row(ui, "Face Overlay Type", PT::FaceDetail, &detail_lbl) {
+                        picker_to_open = Some(PT::FaceDetail);
+                    }
+                    face_changed |= draw_kk_shape_slider(
+                        ui,
+                        "Face Overlay Strength",
+                        &mut self.card.custom.face.detail_power,
+                        0.0,
+                    );
+                });
+
+            // === 2. Head (KKABMX — shown only when Advanced chara edit is enabled) ===
+            if show_adv {
+                egui::CollapsingHeader::new(RichText::new("Head").strong().size(12.5).color(adv_color))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let abm = &mut self.card.abm_bone_data;
+                        abm_changed |= draw_abm_single_slider(ui, "Head Scale", abm, "cf_J_FaceBase", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Head Position", abm, "cf_J_FaceBase", AbmField::Length);
+                        abm_changed |= draw_abm_single_slider(ui, "Head + Neck Scale", abm, "cf_s_head", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Upper Head Scale", abm, "cf_J_FaceUp_ty", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Upper Front Head Scale", abm, "cf_J_FaceUp_tz", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Lower Head Scale 1", abm, "cf_J_FaceLow_sx", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Lower Head Scale 2", abm, "cf_J_FaceLow_tz", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Head Collision Scale", abm, "cf_hit_head", AbmField::UniformScale);
+                    });
+            }
+
+            // === 3. Ears ===
+            egui::CollapsingHeader::new(RichText::new("Ears").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for idx in 47..=51 {
+                        if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                            face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        }
+                    }
+                    if show_adv {
+                        ui.separator();
+                        let s_base = draw_abm_side_row(ui, &mut self.abm_side_sel, "ears_base");
+                        abm_changed |= draw_abm_pair_slider(ui, "Ear Scale", &mut self.card.abm_bone_data, "cf_J_EarBase_ry_L", "cf_J_EarBase_ry_R", s_base, AbmField::UniformScale);
+                        abm_changed |= draw_abm_pair_slider(ui, "Ear Offset", &mut self.card.abm_bone_data, "cf_J_EarBase_ry_L", "cf_J_EarBase_ry_R", s_base, AbmField::Length);
+                        ui.separator();
+                        let s_up = draw_abm_side_row(ui, &mut self.abm_side_sel, "ears_up");
+                        abm_changed |= draw_abm_pair_slider(ui, "Upper Ear Scale", &mut self.card.abm_bone_data, "cf_J_EarUp_L", "cf_J_EarUp_R", s_up, AbmField::UniformScale);
+                        ui.separator();
+                        let s_low = draw_abm_side_row(ui, &mut self.abm_side_sel, "ears_low");
+                        abm_changed |= draw_abm_pair_slider(ui, "Lower Ear Scale", &mut self.card.abm_bone_data, "cf_J_EarLow_L", "cf_J_EarLow_R", s_low, AbmField::UniformScale);
+                    }
+                });
+
+            // === 4. Jaw ===
+            egui::CollapsingHeader::new(RichText::new("Jaw").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for idx in 6..=13 {
+                        if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                            face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        }
+                    }
+                    if show_adv {
+                        ui.separator();
+                        let abm = &mut self.card.abm_bone_data;
+                        abm_changed |= draw_abm_single_slider(ui, "Jaw Scale", abm, "cf_J_Chin_Base", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Chin Scale", abm, "cf_J_ChinLow", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Chin Tip Scale", abm, "cf_J_ChinTip_Base", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Mouth Cavity Scale", abm, "cf_J_MouthCavity", AbmField::UniformScale);
+                    }
+                });
+
+            // === 5. Cheeks ===
+            egui::CollapsingHeader::new(RichText::new("Cheeks").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for idx in 14..=18 {
+                        if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                            face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        }
+                    }
+                    face_changed |= draw_kk_shape_slider(
+                        ui,
+                        "Cheek Gloss",
+                        &mut self.card.custom.face.cheek_gloss_power,
+                        0.0,
+                    );
+                    if show_adv {
+                        ui.separator();
+                        abm_changed |= draw_abm_single_slider(ui, "Cheek Scale", &mut self.card.abm_bone_data, "cf_J_CheekUpBase", AbmField::UniformScale);
+                        ui.separator();
+                        let s_cb = draw_abm_side_row(ui, &mut self.abm_side_sel, "cheekbone");
+                        abm_changed |= draw_abm_pair_slider(ui, "Cheekbone Scale", &mut self.card.abm_bone_data, "cf_J_CheekUp2_L", "cf_J_CheekUp2_R", s_cb, AbmField::UniformScale);
+                        ui.separator();
+                        let s_uc = draw_abm_side_row(ui, &mut self.abm_side_sel, "cheek_up");
+                        abm_changed |= draw_abm_pair_slider(ui, "Upper Cheek Scale", &mut self.card.abm_bone_data, "cf_J_CheekUp_s_L", "cf_J_CheekUp_s_R", s_uc, AbmField::UniformScale);
+                        ui.separator();
+                        let s_lc = draw_abm_side_row(ui, &mut self.abm_side_sel, "cheek_low");
+                        abm_changed |= draw_abm_pair_slider(ui, "Lower Cheek Scale", &mut self.card.abm_bone_data, "cf_J_CheekLow_s_L", "cf_J_CheekLow_s_R", s_lc, AbmField::UniformScale);
+                    }
+                });
+
+            // === 6. Eyebrows ===
+            egui::CollapsingHeader::new(RichText::new("Eyebrows").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for idx in 19..=23 {
+                        if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                            face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if draw_picker_row(ui, "Eyebrow Type", PT::Eyebrow, &brow_lbl) {
+                        picker_to_open = Some(PT::Eyebrow);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eyebrow Color").size(11.5));
+                        face_changed |= ui
+                            .color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyebrow_color)
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eyebrows Show Through Hair").size(11.0));
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 0, "Config").changed();
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 1, "No").changed();
+                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 2, "Yes").changed();
+                    });
+                    ui.add_space(3.0);
+                    let btn_w = ui.available_width().min(260.0);
+                    if ui
+                        .add_sized([btn_w, 21.0], egui::Button::new(RichText::new("Copy Eyebrow Color To Hair And Pubic Hair").size(10.5)))
+                        .clicked()
+                    {
+                        let col = self.card.custom.face.eyebrow_color;
+                        for hp in &mut self.card.custom.hair.parts {
+                            hp.base_color = col;
+                        }
+                        self.card.custom.body.underhair_color = col;
+                        hair_or_body_changed = true;
+                        face_changed = true;
+                    }
+                    if ui
+                        .add_sized([btn_w, 21.0], egui::Button::new(RichText::new("Copy Hair Color To Eyebrows").size(10.5)))
+                        .clicked()
+                    {
+                        if let Some(hp) = self.card.custom.hair.parts.first() {
+                            self.card.custom.face.eyebrow_color = hp.base_color;
+                            face_changed = true;
+                        }
+                    }
+                    if ui
+                        .add_sized([btn_w, 21.0], egui::Button::new(RichText::new("Copy Pubic Hair Color To Eyebrows").size(10.5)))
+                        .clicked()
+                    {
+                        self.card.custom.face.eyebrow_color = self.card.custom.body.underhair_color;
+                        face_changed = true;
+                    }
+                    if show_adv {
+                        ui.separator();
+                        let s_bm = draw_abm_side_row(ui, &mut self.abm_side_sel, "brow_main");
+                        abm_changed |= draw_abm_pair_slider(ui, "Eyebrow Scale", &mut self.card.abm_bone_data, "cf_J_Mayu_L", "cf_J_Mayu_R", s_bm, AbmField::UniformScale);
+                        ui.separator();
+                        let s_bi = draw_abm_side_row(ui, &mut self.abm_side_sel, "brow_mid");
+                        abm_changed |= draw_abm_pair_slider(ui, "Inner Eyebrow Scale", &mut self.card.abm_bone_data, "cf_J_MayuMid_s_L", "cf_J_MayuMid_s_R", s_bi, AbmField::UniformScale);
+                        ui.separator();
+                        let s_bo = draw_abm_side_row(ui, &mut self.abm_side_sel, "brow_tip");
+                        abm_changed |= draw_abm_pair_slider(ui, "Outer Eyebrow Scale", &mut self.card.abm_bone_data, "cf_J_MayuTip_s_L", "cf_J_MayuTip_s_R", s_bo, AbmField::UniformScale);
+                    }
+                });
+
+            // === 7. Upper Eyelashes (KKABMX — shown only when Advanced chara edit is enabled) ===
+            if show_adv {
+                egui::CollapsingHeader::new(RichText::new("Upper Eyelashes").strong().size(12.5).color(adv_color))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let pairs = [
+                            ("ulash_1", "Upper Eyelashes Scale 1", "cf_J_Eye01_s_L", "cf_J_Eye01_s_R"),
+                            ("ulash_2", "Upper Eyelashes Scale 2", "cf_J_Eye02_s_L", "cf_J_Eye02_s_R"),
+                            ("ulash_3", "Upper Eyelashes Scale 3", "cf_J_Eye03_s_L", "cf_J_Eye03_s_R"),
+                            ("ulash_4", "Upper Eyelashes Scale 4", "cf_J_Eye04_s_L", "cf_J_Eye04_s_R"),
+                            ("ulash_5", "Upper Eyelashes Scale 5", "cf_J_Eye05_s_L", "cf_J_Eye05_s_R"),
+                        ];
+                        for (i, (key, label, bl, br)) in pairs.iter().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            let side = draw_abm_side_row(ui, &mut self.abm_side_sel, key);
+                            abm_changed |= draw_abm_pair_slider(ui, label, &mut self.card.abm_bone_data, bl, br, side, AbmField::UniformScale);
+                        }
+                    });
+
+                // === 8. Lower Eyelashes (KKABMX) ===
+                egui::CollapsingHeader::new(RichText::new("Lower Eyelashes").strong().size(12.5).color(adv_color))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let pairs = [
+                            ("llash_1", "Lower Eyelashes Scale 1", "cf_J_Eye06_s_L", "cf_J_Eye06_s_R"),
+                            ("llash_2", "Lower Eyelashes Scale 2", "cf_J_Eye07_s_L", "cf_J_Eye07_s_R"),
+                            ("llash_3", "Lower Eyelashes Scale 3", "cf_J_Eye08_s_L", "cf_J_Eye08_s_R"),
+                        ];
+                        for (i, (key, label, bl, br)) in pairs.iter().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            let side = draw_abm_side_row(ui, &mut self.abm_side_sel, key);
+                            abm_changed |= draw_abm_pair_slider(ui, label, &mut self.card.abm_bone_data, bl, br, side, AbmField::UniformScale);
+                        }
+                    });
+            }
+
+            // === 9. Eyes (exact match to Koikatsu Eyes tab) ===
+            egui::CollapsingHeader::new(RichText::new("Eyes").strong().size(12.5))
                 .default_open(true)
                 .show(ui, |ui| {
                     for idx in 24..=37 {
@@ -4214,77 +4878,25 @@ impl KoiRustsuApp {
                         }
                     }
                     ui.add_space(4.0);
-                    // Upper Eyeliner Type (cat 412)
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Upper Eyeliner Type").size(11.5));
-                        let cur_up = self.card.custom.face.eyeline_up_id;
-                        let up_label = self
-                            .eyeline_up_options
-                            .iter()
-                            .find(|(id, _)| *id == cur_up)
-                            .map(|(_, n)| n.clone())
-                            .unwrap_or_else(|| {
-                                if self.card.uar_info.iter().any(|u| {
-                                    u.property.ends_with("eyelineUpId")
-                                        && u.mod_id.to_ascii_lowercase().contains("support")
-                                }) {
-                                    format!("None (Mod {cur_up})")
-                                } else {
-                                    format!("Mod #{cur_up}")
-                                }
-                            });
-                        egui::ComboBox::from_id_salt("face_eyeline_up_combo")
-                            .selected_text(up_label)
-                            .width(145.0)
-                            .show_ui(ui, |ui| {
-                                for (id, name) in &self.eyeline_up_options {
-                                    if ui
-                                        .selectable_value(&mut self.card.custom.face.eyeline_up_id, *id, name)
-                                        .changed()
-                                    {
-                                        eyeline_up_changed = Some(*id);
-                                        face_changed = true;
-                                    }
-                                }
-                            });
-                    });
-                    // Lower Eyeliner Type (cat 413)
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Lower Eyeliner Type").size(11.5));
-                        let cur_dn = self.card.custom.face.eyeline_down_id;
-                        let dn_label = self
-                            .eyeline_down_options
-                            .iter()
-                            .find(|(id, _)| *id == cur_dn)
-                            .map(|(_, n)| n.clone())
-                            .unwrap_or_else(|| format!("Mod #{cur_dn}"));
-                        egui::ComboBox::from_id_salt("face_eyeline_down_combo")
-                            .selected_text(dn_label)
-                            .width(145.0)
-                            .show_ui(ui, |ui| {
-                                for (id, name) in &self.eyeline_down_options {
-                                    if ui
-                                        .selectable_value(&mut self.card.custom.face.eyeline_down_id, *id, name)
-                                        .changed()
-                                    {
-                                        eyeline_down_changed = Some(*id);
-                                        face_changed = true;
-                                    }
-                                }
-                            });
-                    });
-                    // Eyeliner Color
+                    if draw_picker_row(ui, "Upper Eyeliner Type", PT::EyelineUp, &el_up_lbl) {
+                        picker_to_open = Some(PT::EyelineUp);
+                    }
+                    if draw_picker_row(ui, "Lower Eyeliner Type", PT::EyelineDown, &el_dn_lbl) {
+                        picker_to_open = Some(PT::EyelineDown);
+                    }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Eyeliner Color").size(11.5));
                         face_changed |= ui
                             .color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyeline_color)
                             .changed();
                     });
-                    // Eye Open Max (0..100 + Reset)
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Eye Open Max").size(11.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0))).clicked() {
+                            if ui
+                                .add(egui::Button::new(RichText::new("Reset").size(10.5)).min_size(egui::vec2(38.0, 18.0)))
+                                .clicked()
+                            {
                                 self.eye_open = 1.0;
                                 self.card.status.eyes_open_max = 1.0;
                                 face_changed = true;
@@ -4298,7 +4910,6 @@ impl KoiRustsuApp {
                             }
                         });
                     });
-                    // Disable Character Blinking
                     let mut disable_blink = !self.auto_blink;
                     if ui.checkbox(&mut disable_blink, "Disable Character Blinking").changed() {
                         self.auto_blink = !disable_blink;
@@ -4307,122 +4918,471 @@ impl KoiRustsuApp {
                     }
                 });
 
-            ui.add_space(4.0);
-            // === Iris, Highlights & Through-Hair ===
-            egui::CollapsingHeader::new(RichText::new("Iris & Eye Colors").strong().size(12.5))
+            // === 10. Eyes 2 (KKABMX — shown only when Advanced chara edit is enabled) ===
+            if show_adv {
+                egui::CollapsingHeader::new(RichText::new("Eyes 2").strong().size(12.5).color(adv_color))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        abm_changed |= draw_abm_single_slider(ui, "Both Eyeballs Scale", &mut self.card.abm_bone_data, "cf_J_Eye_tz", AbmField::UniformScale);
+                        ui.separator();
+                        let s_eb1 = draw_abm_side_row(ui, &mut self.abm_side_sel, "eyeball_1");
+                        abm_changed |= draw_abm_pair_slider(ui, "Eyeball Scale 1", &mut self.card.abm_bone_data, "cf_J_Eye_rz_L", "cf_J_Eye_rz_R", s_eb1, AbmField::UniformScale);
+                        ui.separator();
+                        let s_eb2 = draw_abm_side_row(ui, &mut self.abm_side_sel, "eyeball_2");
+                        abm_changed |= draw_abm_pair_slider(ui, "Eyeball Scale 2", &mut self.card.abm_bone_data, "cf_J_Eye_tx_L", "cf_J_Eye_tx_R", s_eb2, AbmField::UniformScale);
+                    });
+            }
+
+            // === 11. Iris (matches 11iris.png) ===
+            egui::CollapsingHeader::new(RichText::new("Iris").strong().size(12.5))
                 .default_open(false)
                 .show(ui, |ui| {
+                    if draw_picker_row(ui, "Sclera Type", PT::Sclera, &sclera_lbl) {
+                        picker_to_open = Some(PT::Sclera);
+                    }
                     ui.horizontal(|ui| {
-                        ui.label("Eye L:");
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[0].base_color).changed();
-                        ui.label("Grad:");
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[0].sub_color).changed();
-                        ui.label("Brow:");
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyebrow_color).changed();
+                        ui.label(RichText::new("Color of Eye Whites 1").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.white_base_color).changed();
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Eye R:");
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].base_color).changed();
-                        ui.label("Grad:");
-                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.pupil[1].sub_color).changed();
+                        ui.label(RichText::new("Color of Eye Whites 2").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.white_sub_color).changed();
                     });
+                    ui.separator();
+                    if draw_picker_row(ui, "Upper Highlight Type", PT::HighlightUp, &hl_up_lbl) {
+                        picker_to_open = Some(PT::HighlightUp);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Upper Highlight Color").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.hl_up_color).changed();
+                    });
+                    if draw_picker_row(ui, "Lower Highlight Type", PT::HighlightDown, &hl_dn_lbl) {
+                        picker_to_open = Some(PT::HighlightDown);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Lower Highlight Color").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.hl_down_color).changed();
+                    });
+                    face_changed |= draw_kk_shape_slider(ui, "Upper Highlight Vertical", &mut self.card.custom.face.hl_up_y, 0.5);
+                    face_changed |= draw_kk_shape_slider(ui, "Lower Highlight Vertical", &mut self.card.custom.face.hl_down_y, 0.5);
+                    ui.separator();
+                    face_changed |= draw_kk_shape_slider(ui, "Iris Spacing", &mut self.card.custom.face.pupil_x, 0.5);
+                    face_changed |= draw_kk_shape_slider(ui, "Iris Vertical Position", &mut self.card.custom.face.pupil_y, 0.5);
                     face_changed |= draw_kk_shape_slider(ui, "Iris Width", &mut self.card.custom.face.pupil_width, 0.5);
                     face_changed |= draw_kk_shape_slider(ui, "Iris Height", &mut self.card.custom.face.pupil_height, 0.5);
-                    face_changed |= draw_kk_shape_slider(ui, "Iris H-Pos", &mut self.card.custom.face.pupil_x, 0.5);
-                    face_changed |= draw_kk_shape_slider(ui, "Iris V-Pos", &mut self.card.custom.face.pupil_y, 0.5);
-                    face_changed |= draw_kk_shape_slider(ui, "Highlight Up Y", &mut self.card.custom.face.hl_up_y, 0.5);
-                    face_changed |= draw_kk_shape_slider(ui, "Highlight Down Y", &mut self.card.custom.face.hl_down_y, 0.5);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Eyebrows Through Hair:").size(11.5));
-                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 0, "Config").changed();
-                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 1, "No").changed();
-                        face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyebrow, 2, "Yes").changed();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Irises Through Hair:").size(11.5));
+                        ui.label(RichText::new("Irises Show Through Hair").size(11.0));
                         face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 0, "Config").changed();
                         face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 1, "No").changed();
                         face_changed |= ui.radio_value(&mut self.card.custom.face.foreground_eyes, 2, "Yes").changed();
                     });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eye To Edit").size(11.0));
+                        ui.radio_value(&mut self.iris_edit_side, 0, "Both");
+                        ui.radio_value(&mut self.iris_edit_side, 1, "Left");
+                        ui.radio_value(&mut self.iris_edit_side, 2, "Right");
+                    });
+                    let side = self.iris_edit_side;
+                    if draw_picker_row(ui, "Eye Type", PT::EyeType(side), &eye_type_lbl) {
+                        picker_to_open = Some(PT::EyeType(side));
+                    }
+                    let mut c1 = self.card.custom.face.pupil[iris_idx].base_color;
+                    let mut c2 = self.card.custom.face.pupil[iris_idx].sub_color;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Iris Color 1").size(11.5));
+                        if ui.color_edit_button_rgba_unmultiplied(&mut c1).changed() {
+                            if side == 0 || side == 1 {
+                                self.card.custom.face.pupil[0].base_color = c1;
+                            }
+                            if side == 0 || side == 2 {
+                                self.card.custom.face.pupil[1].base_color = c1;
+                            }
+                            face_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Iris Color 2").size(11.5));
+                        if ui.color_edit_button_rgba_unmultiplied(&mut c2).changed() {
+                            if side == 0 || side == 1 {
+                                self.card.custom.face.pupil[0].sub_color = c2;
+                            }
+                            if side == 0 || side == 2 {
+                                self.card.custom.face.pupil[1].sub_color = c2;
+                            }
+                            face_changed = true;
+                        }
+                    });
+                    if draw_picker_row(ui, "Eye Gradient Type", PT::EyeGradient(side), &eye_grad_lbl) {
+                        picker_to_open = Some(PT::EyeGradient(side));
+                    }
+                    let mut gb = self.card.custom.face.pupil[iris_idx].grad_blend;
+                    if draw_kk_shape_slider(ui, "Eye Gradient Strength", &mut gb, 0.5) {
+                        if side == 0 || side == 1 {
+                            self.card.custom.face.pupil[0].grad_blend = gb;
+                        }
+                        if side == 0 || side == 2 {
+                            self.card.custom.face.pupil[1].grad_blend = gb;
+                        }
+                        face_changed = true;
+                    }
+                    let mut go = self.card.custom.face.pupil[iris_idx].grad_offset_y;
+                    if draw_kk_shape_slider(ui, "Eye Gradient Vertical", &mut go, 0.5) {
+                        if side == 0 || side == 1 {
+                            self.card.custom.face.pupil[0].grad_offset_y = go;
+                        }
+                        if side == 0 || side == 2 {
+                            self.card.custom.face.pupil[1].grad_offset_y = go;
+                        }
+                        face_changed = true;
+                    }
+                    let mut gs = self.card.custom.face.pupil[iris_idx].grad_scale;
+                    if draw_kk_shape_slider(ui, "Eye Gradient Size", &mut gs, 0.5) {
+                        if side == 0 || side == 1 {
+                            self.card.custom.face.pupil[0].grad_scale = gs;
+                        }
+                        if side == 0 || side == 2 {
+                            self.card.custom.face.pupil[1].grad_scale = gs;
+                        }
+                        face_changed = true;
+                    }
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("Copy Left Eye To Right").size(10.5)).clicked() {
+                            copy_eye_lr = Some((0, 1));
+                        }
+                        if ui.button(RichText::new("Copy Right Eye To Left").size(10.5)).clicked() {
+                            copy_eye_lr = Some((1, 0));
+                        }
+                    });
                 });
 
-            // === Remaining Face Shape Groups ===
-            let groups: [(&str, std::ops::RangeInclusive<usize>); 7] = [
-                ("Head", 0..=5),
-                ("Jaw & Chin", 6..=13),
-                ("Cheeks", 14..=18),
-                ("Eyebrows", 19..=23),
-                ("Nose", 38..=40),
-                ("Mouth", 41..=46),
-                ("Ears", 47..=51),
-            ];
-            for (gname, range) in groups {
-                egui::CollapsingHeader::new(RichText::new(gname).strong().size(12.5))
+            // === 12. Eye Overlays (matches 12eyeoverlay.png & 12eyeoverlay-2.png) ===
+            egui::CollapsingHeader::new(RichText::new("Eye Overlays").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.checkbox(&mut self.eye_overlay_per_outfit, "Use different overlays per outfit");
+                    ui.separator();
+
+                    let draw_overlay_slot = |ui: &mut egui::Ui,
+                                             title: &str,
+                                             cur_path: Option<&str>,
+                                             keys: Vec<&'static str>,
+                                             action_out: &mut Option<(Vec<&'static str>, u8)>| {
+                        ui.label(RichText::new(title).size(11.0).strong());
+                        let status_txt = cur_path
+                            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+                            .unwrap_or("None");
+                        ui.label(RichText::new(format!("Texture: {status_txt}")).size(10.0).color(Color32::from_rgb(160, 172, 195)));
+                        ui.horizontal(|ui| {
+                            if ui.button(RichText::new("Load new texture").size(10.5)).clicked() {
+                                *action_out = Some((keys.clone(), 0));
+                            }
+                            if ui.add_enabled(cur_path.is_some(), egui::Button::new(RichText::new("Clear").size(10.5))).clicked() {
+                                *action_out = Some((keys.clone(), 1));
+                            }
+                            if ui.add_enabled(cur_path.is_some(), egui::Button::new(RichText::new("Export").size(10.5))).clicked() {
+                                *action_out = Some((keys, 2));
+                            }
+                        });
+                    };
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eye to edit").size(11.0));
+                        ui.radio_value(&mut self.eye_over_side, 0, "Both");
+                        ui.radio_value(&mut self.eye_over_side, 1, "Left");
+                        ui.radio_value(&mut self.eye_over_side, 2, "Right");
+                    });
+                    let over_keys = match self.eye_over_side {
+                        1 => vec!["eyeoverl"],
+                        2 => vec!["eyeoverr"],
+                        _ => vec!["eyeover", "eyeoverl", "eyeoverr"],
+                    };
+                    draw_overlay_slot(
+                        ui,
+                        "Iris overlay texture (On top of original iris)",
+                        ksox_eye_over_p.as_deref(),
+                        over_keys,
+                        &mut overlay_action,
+                    );
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eye to edit").size(11.0));
+                        ui.radio_value(&mut self.eye_under_side, 0, "Both");
+                        ui.radio_value(&mut self.eye_under_side, 1, "Left");
+                        ui.radio_value(&mut self.eye_under_side, 2, "Right");
+                    });
+                    let under_keys = match self.eye_under_side {
+                        1 => vec!["eyeunderl"],
+                        2 => vec!["eyeunderr"],
+                        _ => vec!["eyeunder", "eyeunderl", "eyeunderr"],
+                    };
+                    draw_overlay_slot(
+                        ui,
+                        "Iris underlay texture (Before coloring and effects)",
+                        ksox_eye_under_p.as_deref(),
+                        under_keys,
+                        &mut overlay_action,
+                    );
+                    ui.separator();
+                    draw_overlay_slot(
+                        ui,
+                        "Eyelashes override texture",
+                        ksox_lash_p.as_deref(),
+                        vec!["eyelineover"],
+                        &mut overlay_action,
+                    );
+                    ui.separator();
+                    draw_overlay_slot(
+                        ui,
+                        "Eyebrow override texture",
+                        ksox_brow_p.as_deref(),
+                        vec!["eyebrowover"],
+                        &mut overlay_action,
+                    );
+                });
+
+            // === 13. Nose (matches 13nose.png) ===
+            egui::CollapsingHeader::new(RichText::new("Nose").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for idx in 38..=40 {
+                        if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                            face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if draw_picker_row(ui, "Nose Type", PT::Nose, &nose_lbl) {
+                        picker_to_open = Some(PT::Nose);
+                    }
+                    if show_adv {
+                        ui.separator();
+                        let abm = &mut self.card.abm_bone_data;
+                        abm_changed |= draw_abm_single_slider(ui, "Nose Scale", abm, "cf_J_NoseBase_rx", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Nose Tip Scale", abm, "cf_J_Nose_tip", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Nose Bridge Scale 1", abm, "cf_J_NoseBridge_rx", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Nose Bridge Scale 2", abm, "cf_J_NoseBridge_ty", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Glasses Accessory Scale", abm, "cf_J_megane_rx_ear", AbmField::UniformScale);
+                    }
+                });
+
+            // === 14. Mouth (matches 14mouth.png) ===
+            egui::CollapsingHeader::new(RichText::new("Mouth").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mp_idx = (self.mouth_ptn.max(0) as usize).min(crate::rig::MOUTH_PATTERNS.len() - 1);
+                    let mp_label = format!("{mp_idx:02}: {}", crate::rig::MOUTH_PATTERNS[mp_idx].name);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Mouth Pattern").size(11.5));
+                        egui::ComboBox::from_id_salt("face_mouth_ptn_combo")
+                            .selected_text(mp_label)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for (i, mp) in crate::rig::MOUTH_PATTERNS.iter().enumerate() {
+                                    let lbl = format!("{i:02}: {}", mp.name);
+                                    if ui.selectable_value(&mut self.mouth_ptn, i as i32, lbl).changed() {
+                                        self.card.status.mouth_ptn = self.mouth_ptn;
+                                        face_changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    face_changed |= draw_kk_shape_slider(ui, "Mouth Open", &mut self.mouth_open, 0.0);
+                    self.mouth_open = self.mouth_open.clamp(0.0, 1.0);
+                    self.card.status.mouth_open_max = self.mouth_open;
+                    ui.separator();
+                    for idx in 41..=46 {
+                        if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
+                            face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if draw_picker_row(ui, "Lip Line Type", PT::LipLine, &lipline_lbl) {
+                        picker_to_open = Some(PT::LipLine);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Lip Line Color").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.lip_line_color).changed();
+                    });
+                    face_changed |= draw_kk_shape_slider(ui, "Lip Gloss", &mut self.card.custom.face.lip_gloss_power, 0.0);
+                    ui.checkbox(&mut self.card.custom.face.double_tooth, "Enable Fangs")
+                        .changed()
+                        .then(|| face_changed = true);
+                });
+
+            // === 15. Mouth 2 (KKABMX — shown only when Advanced chara edit is enabled) ===
+            if show_adv {
+                egui::CollapsingHeader::new(RichText::new("Mouth 2").strong().size(12.5).color(adv_color))
                     .default_open(false)
                     .show(ui, |ui| {
-                        if gname == "Mouth" {
-                            let mp_idx = (self.mouth_ptn.max(0) as usize).min(crate::rig::MOUTH_PATTERNS.len() - 1);
-                            let mp_label = format!("{mp_idx:02}: {}", crate::rig::MOUTH_PATTERNS[mp_idx].name);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Mouth Pattern").size(11.5));
-                                egui::ComboBox::from_id_salt("face_mouth_ptn_combo")
-                                    .selected_text(mp_label)
-                                    .width(150.0)
-                                    .show_ui(ui, |ui| {
-                                        for (i, mp) in crate::rig::MOUTH_PATTERNS.iter().enumerate() {
-                                            let lbl = format!("{i:02}: {}", mp.name);
-                                            if ui.selectable_value(&mut self.mouth_ptn, i as i32, lbl).changed() {
-                                                self.card.status.mouth_ptn = self.mouth_ptn;
-                                                face_changed = true;
-                                            }
-                                        }
-                                    });
-                            });
-                            face_changed |= draw_kk_shape_slider(ui, "Mouth Open", &mut self.mouth_open, 0.0);
-                            self.mouth_open = self.mouth_open.clamp(0.0, 1.0);
-                            self.card.status.mouth_open_max = self.mouth_open;
-                            ui.checkbox(&mut self.card.custom.face.double_tooth, "Fangs (Double Tooth)")
-                                .changed()
-                                .then(|| face_changed = true);
-                            ui.add_space(4.0);
-                        }
-                        for idx in range {
-                            if let Some(val) = self.card.custom.face.shape_value_face.get_mut(idx) {
-                                face_changed |= draw_kk_shape_slider(ui, FACE_SHAPE_NAMES[idx], val, 0.5);
+                        abm_changed |= draw_abm_single_slider(ui, "Mouth Scale 1", &mut self.card.abm_bone_data, "cf_J_MouthBase_rx", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Mouth Scale 2", &mut self.card.abm_bone_data, "cf_J_MouthBase_ty", AbmField::UniformScale);
+                        ui.separator();
+                        let s_ms = draw_abm_side_row(ui, &mut self.abm_side_sel, "mouth_side");
+                        abm_changed |= draw_abm_pair_slider(ui, "Mouth Side Scale", &mut self.card.abm_bone_data, "cf_J_Mouth_L", "cf_J_Mouth_R", s_ms, AbmField::UniformScale);
+                        ui.separator();
+                        abm_changed |= draw_abm_single_slider(ui, "Upper Lip Scale", &mut self.card.abm_bone_data, "cf_J_Mouthup", AbmField::UniformScale);
+                        abm_changed |= draw_abm_single_slider(ui, "Lower Lip Scale", &mut self.card.abm_bone_data, "cf_J_MouthLow", AbmField::UniformScale);
+                    });
+            }
+
+            // === 16. Mole (matches 16mole.png) ===
+            egui::CollapsingHeader::new(RichText::new("Mole").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    if draw_picker_row(ui, "Mole Type", PT::Mole, &mole_lbl) {
+                        picker_to_open = Some(PT::Mole);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Mole Color").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.mole_color).changed();
+                    });
+                    face_changed |= draw_kk_shape_slider(ui, "Mole Horizontal Position", &mut self.card.custom.face.mole_layout[0], 0.5);
+                    face_changed |= draw_kk_shape_slider(ui, "Mole Vertical Position", &mut self.card.custom.face.mole_layout[1], 0.4);
+                    face_changed |= draw_kk_shape_slider(ui, "Mole Size", &mut self.card.custom.face.mole_layout[3], 0.5);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Presets:").size(10.5));
+                        for (lbl, x, y, s) in [
+                            ("Under Eye L", 0.34f32, 0.52f32, 0.25f32),
+                            ("Under Eye R", 0.66, 0.52, 0.25),
+                            ("Cheek L", 0.30, 0.42, 0.25),
+                            ("Cheek R", 0.70, 0.42, 0.25),
+                            ("Near Lip", 0.60, 0.28, 0.25),
+                        ] {
+                            if ui.small_button(lbl).clicked() {
+                                self.card.custom.face.mole_layout = [x, y, 0.0, s];
+                                face_changed = true;
                             }
                         }
                     });
-            }
+                });
+
+            // === 17. Makeup (matches 17makeup.png) ===
+            egui::CollapsingHeader::new(RichText::new("Makeup").strong().size(12.5))
+                .default_open(false)
+                .show(ui, |ui| {
+                    if draw_picker_row(ui, "Eyeshadow Type", PT::Eyeshadow, &eyeshadow_lbl) {
+                        picker_to_open = Some(PT::Eyeshadow);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Eye Shadow Color").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.eyeshadow_color).changed();
+                    });
+                    ui.separator();
+                    if draw_picker_row(ui, "Cheek Type", PT::Cheek, &cheek_lbl) {
+                        picker_to_open = Some(PT::Cheek);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cheek Color").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.cheek_color).changed();
+                    });
+                    ui.separator();
+                    if draw_picker_row(ui, "Lip Type", PT::Lip, &lip_lbl) {
+                        picker_to_open = Some(PT::Lip);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Lip Color").size(11.5));
+                        face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.lip_color).changed();
+                    });
+                    for slot in 0..2 {
+                        ui.separator();
+                        let num = if slot == 0 { "01" } else { "02" };
+                        let plbl = if slot == 0 { &paint0_lbl } else { &paint1_lbl };
+                        if draw_picker_row(ui, &format!("Paint Type {num}"), PT::FacePaint(slot), plbl) {
+                            picker_to_open = Some(PT::FacePaint(slot));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Paint Color {num}")).size(11.5));
+                            face_changed |= ui.color_edit_button_rgba_unmultiplied(&mut self.card.custom.face.paint_color[slot]).changed();
+                        });
+                        face_changed |= draw_kk_shape_slider(ui, &format!("Horizontal Position {num}"), &mut self.card.custom.face.paint_layout[slot][0], 0.5);
+                        face_changed |= draw_kk_shape_slider(ui, &format!("Vertical Position {num}"), &mut self.card.custom.face.paint_layout[slot][1], 0.5);
+                        face_changed |= draw_kk_shape_slider(ui, &format!("Rotate {num}"), &mut self.card.custom.face.paint_layout[slot][2], 0.5);
+                        face_changed |= draw_kk_shape_slider(ui, &format!("Size {num}"), &mut self.card.custom.face.paint_layout[slot][3], 0.5);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("Preset Positions {num}:")).size(10.5));
+                            for (pid, pname) in [
+                                (0i32, "Cheek R"),
+                                (1, "Cheek L"),
+                                (2, "Forehead"),
+                                (3, "Nose"),
+                                (4, "Chin"),
+                                (5, "Full"),
+                            ] {
+                                if ui.selectable_label(self.card.custom.face.paint_layout_id[slot] == pid, pname).clicked() {
+                                    self.card.custom.face.paint_layout_id[slot] = pid;
+                                    self.card.custom.face.paint_layout[slot] = [0.5, 0.5, 0.5, 0.5];
+                                    face_changed = true;
+                                }
+                            }
+                        });
+                    }
+                });
         });
 
-        if face_changed {
+        if let Some(target) = picker_to_open {
+            self.item_picker.open(target);
+        }
+
+        if let Some((src, dst)) = copy_eye_lr {
+            self.card.custom.face.pupil[dst] = self.card.custom.face.pupil[src].clone();
+            if let Some(rig) = &mut self.rig {
+                let (sk, dk) = if src == 0 { ("eye_l", "eye_r") } else { ("eye_r", "eye_l") };
+                if let Some(p) = rig.face_textures.get(sk).cloned() {
+                    rig.face_textures.insert(dk.to_string(), p);
+                }
+                let (sg, dg) = if src == 0 { ("eye_grad_l", "eye_grad_r") } else { ("eye_grad_r", "eye_grad_l") };
+                if let Some(p) = rig.face_textures.get(sg).cloned() {
+                    rig.face_textures.insert(dg.to_string(), p);
+                }
+            }
+            face_changed = true;
+        }
+
+        if let Some((keys, act)) = overlay_action {
+            match act {
+                0 => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PNG Image", &["png"])
+                        .pick_file()
+                    {
+                        self.set_ksox_overlay_paths(&keys, Some(path.to_string_lossy().into_owned()));
+                    }
+                }
+                1 => {
+                    self.set_ksox_overlay_paths(&keys, None);
+                }
+                2 => {
+                    let existing = keys.iter().find_map(|k| self.ksox_overlay_path(k));
+                    if let Some(src) = existing {
+                        if let Some(dst) = rfd::FileDialog::new()
+                            .add_filter("PNG Image", &["png"])
+                            .set_file_name("overlay.png")
+                            .save_file()
+                        {
+                            let _ = std::fs::copy(&src, &dst);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if face_changed || abm_changed || hair_or_body_changed {
             if !self.is_loading_assets {
                 self.loaded_card.custom.face = self.card.custom.face.clone();
                 self.loaded_card.status.eyes_open_max = self.card.status.eyes_open_max;
                 self.loaded_card.status.eyes_blink = self.card.status.eyes_blink;
+                if abm_changed {
+                    self.loaded_card.abm_bone_data = self.card.abm_bone_data.clone();
+                }
+                if hair_or_body_changed {
+                    self.loaded_card.custom.hair = self.card.custom.hair.clone();
+                    self.loaded_card.custom.body = self.card.custom.body.clone();
+                }
             }
             self.mesh_dirty = true;
-        }
-        if let Some(up_id) = eyeline_up_changed {
-            // Clear any UAR mod override for eyelineUpId so the chosen vanilla type takes effect
-            self.card.uar_info.retain(|u| !u.property.ends_with("eyelineUpId"));
-            if self.abdata_dir.exists() && self.rig.is_some() {
-                self.request_seq += 1;
-                self.backend.send_texture(self.request_seq, "eyeline_up", 412, up_id, "EyelineUpTex", None);
-                self.request_seq += 1;
-                self.backend.send_texture(self.request_seq, "eyeline_shadow", 412, up_id, "EyelineShadowTex", None);
-            } else {
-                self.trigger_backend_extract();
-            }
-        }
-        if let Some(dn_id) = eyeline_down_changed {
-            self.card.uar_info.retain(|u| !u.property.ends_with("eyelineDownId"));
-            if self.abdata_dir.exists() && self.rig.is_some() {
-                self.request_seq += 1;
-                self.backend.send_texture(self.request_seq, "eyeline_down", 413, dn_id, "EyelineDownTex", None);
-            } else {
-                self.trigger_backend_extract();
-            }
         }
     }
 
@@ -4977,6 +5937,9 @@ impl KoiRustsuApp {
         ui.add_space(4.0);
         ui.checkbox(&mut self.advanced_filters, "Advanced filters")
             .on_hover_text("Show approximate hair/eye color, bust size, clothes & accessories count filters in the Cards Filters panel");
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.advanced_chara_edit, "Advanced chara edit")
+            .on_hover_text("Show advanced ABMX bone scale/offset sliders and extra sections (Head, Upper/Lower Eyelashes, Eyes 2) in the Face editor");
         ui.add_space(4.0);
         if ui
             .checkbox(&mut self.enable_breast_physics, "Enable Breast Physics")
@@ -6855,6 +7818,7 @@ impl eframe::App for KoiRustsuApp {
         self.draw_advanced_costume_modal(ctx);
         self.draw_copy_clothes_modal(ctx);
         self.draw_copy_accessories_modal(ctx);
+        self.draw_item_picker_window(ctx);
         self.draw_console(ctx, t);
 
         if let Some(rs) = frame.wgpu_render_state() {
@@ -6874,6 +7838,90 @@ impl eframe::App for KoiRustsuApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbmField {
+    UniformScale,
+    Length,
+}
+
+fn get_abm_bone_value(
+    abm: &HashMap<String, Vec<crate::card::AbmBoneModifier>>,
+    bone: &str,
+    coord_idx: usize,
+    field: AbmField,
+) -> f32 {
+    let Some(m) = abm.get(bone).and_then(|v| v.get(coord_idx).or_else(|| v.first())) else {
+        return 1.0;
+    };
+    match field {
+        AbmField::UniformScale => (m.scale[0] + m.scale[1] + m.scale[2]) / 3.0,
+        AbmField::Length => m.length,
+    }
+}
+
+fn set_abm_bone_value(
+    abm: &mut HashMap<String, Vec<crate::card::AbmBoneModifier>>,
+    bone: &str,
+    coord_idx: usize,
+    field: AbmField,
+    val: f32,
+) {
+    let entry = abm
+        .entry(bone.to_string())
+        .or_insert_with(|| vec![crate::card::AbmBoneModifier::default()]);
+    if entry.is_empty() {
+        entry.push(crate::card::AbmBoneModifier::default());
+    }
+    let idx = if entry.len() > 1 && coord_idx < entry.len() {
+        coord_idx
+    } else {
+        0
+    };
+    let m = &mut entry[idx];
+    match field {
+        AbmField::UniformScale => m.scale = [val, val, val],
+        AbmField::Length => m.length = val,
+    }
+}
+
+fn get_abm_pair_value(
+    abm: &HashMap<String, Vec<crate::card::AbmBoneModifier>>,
+    bone_l: &str,
+    bone_r: &str,
+    coord_idx: usize,
+    side: u8,
+    field: AbmField,
+) -> f32 {
+    match side {
+        1 => get_abm_bone_value(abm, bone_l, coord_idx, field),
+        2 => get_abm_bone_value(abm, bone_r, coord_idx, field),
+        _ => {
+            let l = get_abm_bone_value(abm, bone_l, coord_idx, field);
+            let r = get_abm_bone_value(abm, bone_r, coord_idx, field);
+            (l + r) * 0.5
+        }
+    }
+}
+
+fn set_abm_pair_value(
+    abm: &mut HashMap<String, Vec<crate::card::AbmBoneModifier>>,
+    bone_l: &str,
+    bone_r: &str,
+    coord_idx: usize,
+    side: u8,
+    field: AbmField,
+    val: f32,
+) {
+    match side {
+        1 => set_abm_bone_value(abm, bone_l, coord_idx, field, val),
+        2 => set_abm_bone_value(abm, bone_r, coord_idx, field, val),
+        _ => {
+            set_abm_bone_value(abm, bone_l, coord_idx, field, val);
+            set_abm_bone_value(abm, bone_r, coord_idx, field, val);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6883,12 +7931,14 @@ mod tests {
         let tmp_path = std::env::temp_dir().join("koirustsu_test_config_roundtrip.json");
         let _ = std::fs::remove_file(&tmp_path);
         let mut cfg = AppConfig::default();
+        assert!(!cfg.advanced_chara_edit, "advanced_chara_edit must be hidden by default");
         cfg.abdata_dir = r"D:\Games\Koikatsu\abdata".to_string();
         cfg.bg_mode = BgMode::Static;
         cfg.static_bg_color = [0.22, 0.33, 0.44];
         cfg.shadow_density = 62.5;
         cfg.outline_thickness = 18.0;
         cfg.enable_hair_physics = false;
+        cfg.advanced_chara_edit = true;
         cfg.pose_browser_columns = 4;
         cfg.pose_browser_show_preview_slots = false;
 
@@ -6904,7 +7954,30 @@ mod tests {
         assert!((partial.shadow_density - 42.0).abs() < 1e-4);
         assert_eq!(partial.pose_browser_columns, 6, "out-of-range columns should clamp to 6");
         assert!(partial.enable_breast_physics, "missing fields must fall back to defaults");
+        assert!(!partial.advanced_chara_edit, "missing advanced_chara_edit must default to false");
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn abm_bone_helpers_edit_single_and_paired_sides() {
+        let mut abm: HashMap<String, Vec<crate::card::AbmBoneModifier>> = HashMap::new();
+        assert!((get_abm_bone_value(&abm, "cf_J_FaceBase", 0, AbmField::UniformScale) - 1.0).abs() < 1e-6);
+        set_abm_bone_value(&mut abm, "cf_J_FaceBase", 0, AbmField::UniformScale, 1.25);
+        set_abm_bone_value(&mut abm, "cf_J_FaceBase", 0, AbmField::Length, 0.85);
+        assert!((get_abm_bone_value(&abm, "cf_J_FaceBase", 0, AbmField::UniformScale) - 1.25).abs() < 1e-6);
+        assert!((get_abm_bone_value(&abm, "cf_J_FaceBase", 0, AbmField::Length) - 0.85).abs() < 1e-6);
+
+        // Paired Left/Right editing
+        set_abm_pair_value(&mut abm, "cf_J_EarUp_L", "cf_J_EarUp_R", 0, 1, AbmField::UniformScale, 1.4);
+        set_abm_pair_value(&mut abm, "cf_J_EarUp_L", "cf_J_EarUp_R", 0, 2, AbmField::UniformScale, 0.8);
+        assert!((get_abm_pair_value(&abm, "cf_J_EarUp_L", "cf_J_EarUp_R", 0, 1, AbmField::UniformScale) - 1.4).abs() < 1e-6);
+        assert!((get_abm_pair_value(&abm, "cf_J_EarUp_L", "cf_J_EarUp_R", 0, 2, AbmField::UniformScale) - 0.8).abs() < 1e-6);
+        assert!((get_abm_pair_value(&abm, "cf_J_EarUp_L", "cf_J_EarUp_R", 0, 0, AbmField::UniformScale) - 1.1).abs() < 1e-6);
+
+        // Both resets both sides
+        set_abm_pair_value(&mut abm, "cf_J_EarUp_L", "cf_J_EarUp_R", 0, 0, AbmField::UniformScale, 1.0);
+        assert!((get_abm_bone_value(&abm, "cf_J_EarUp_L", 0, AbmField::UniformScale) - 1.0).abs() < 1e-6);
+        assert!((get_abm_bone_value(&abm, "cf_J_EarUp_R", 0, AbmField::UniformScale) - 1.0).abs() < 1e-6);
     }
 }

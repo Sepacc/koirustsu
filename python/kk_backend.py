@@ -2880,7 +2880,9 @@ def _plan_texture_lookup(
                 _warn(f"missing_tex_item {tag} cat={cat_no} id={item_id}")
             return ("hit", None)
 
-    ab_rel = row.get("MainAB", "0")
+    ab_rel = row.get("ThumbAB", "0") if tex_col == "ThumbTex" else "0"
+    if not ab_rel or ab_rel == "0":
+        ab_rel = row.get("MainAB", "0")
     if not ab_rel or ab_rel == "0":
         ab_rel = row.get("MainTexAB", "0")
     if not ab_rel or ab_rel == "0":

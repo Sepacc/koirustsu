@@ -802,25 +802,25 @@ pub const BODY_SHAPE_NAMES: [&str; 44] = [
 ];
 
 pub const FACE_SHAPE_NAMES: [&str; 52] = [
-    // Head (0..6)
-    "Head Width", "Upper Face Depth", "Upper Face Height", "Upper Face Size", "Lower Face Depth", "Lower Face Width",
-    // Jaw & Chin (6..14)
-    "Jaw Height", "Jaw Width", "Chin Vertical Position", "Chin Width", "Chin Depth", "Chin Tip Height", "Chin Tip Depth", "Chin Tip Width",
+    // General (0..6)
+    "Face Width", "Upper Face Depth", "Upper Face Height", "Upper Face Size", "Lower Face Depth", "Lower Face Width",
+    // Jaw (6..14)
+    "Lower Jaw Vertical Position", "Lower Jaw Depth", "Jaw Vertical Position", "Jaw Width", "Jaw Depth", "Chin Vertical Position", "Chin Depth", "Chin Width",
     // Cheeks (14..19)
-    "Lower Cheek Width", "Lower Cheek Depth", "Upper Cheek Width", "Upper Cheek Depth", "Upper Cheek Height",
+    "Cheekbone Width", "Cheekbone Depth", "Cheek Width", "Cheek Depth", "Cheek Vertical Position",
     // Eyebrows (19..24)
-    "Eyebrow Height", "Eyebrow Spacing", "Eyebrow Angle", "Eyebrow Inner Shape", "Eyebrow Outer Shape",
+    "Eyebrow Vertical Position", "Eyebrow Spacing", "Eyebrow Angle", "Inner Eyebrow Shape", "Outer Eyebrow Shape",
     // Eyes (24..38) — exact Koikatsu Eyes tab order
     "Eyelid Shape 1 (Upper)", "Eyelid Shape 2 (Upper)", "Eyelid Shape 3 (Upper)",
     "Eyelid Shape 1 (Lower)", "Eyelid Shape 2 (Lower)", "Eyelid Shape 3 (Lower)",
     "Eye Vertical Position", "Eye Spacing", "Eye Depth", "Eye Rotation", "Eye Height", "Eye Width",
     "Inner Eye Corner Height", "Outer Eye Corner Height",
     // Nose (38..41)
-    "Nose Tip Height", "Nose Position", "Nose Bridge Height",
+    "Nose Tip Height", "Nose Vertical Position", "Nose Ridge Height",
     // Mouth (41..47)
-    "Mouth Vertical Position", "Mouth Width", "Mouth Depth", "Upper Lip Thickness", "Lower Lip Thickness", "Mouth Corner Shape",
+    "Mouth Vertical Position", "Mouth Width", "Mouth Depth", "Upper Lip Depth", "Lower Lip Depth", "Mouth Corner Shape",
     // Ears (47..52)
-    "Ear Size", "Ear Angle Y", "Ear Angle Z", "Upper Ear Shape", "Lower Ear Shape",
+    "Ear Size", "Ear Angle (Y Axis)", "Ear Angle (Z Axis)", "Upper Ear Shape", "Lower Ear Shape",
 ];
 
 fn find_png_iend_end(data: &[u8]) -> Option<usize> {

@@ -5,6 +5,7 @@ mod backend;
 mod capture;
 mod card;
 mod db;
+mod item_picker;
 mod logger;
 mod pose;
 mod procedural;

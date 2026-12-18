@@ -4097,7 +4097,9 @@ impl RigAssets {
                     find_char_me_color(&mat_clean, "Color", card.custom.face.eyebrow_color),
                     skin_sub,
                     skin_sub,
-                    find_char_me_tex(&mat_clean, "MainTex").or_else(|| self.face_textures.get("eyebrow").cloned()),
+                    ksox_path("eyebrowover")
+                        .or_else(|| find_char_me_tex(&mat_clean, "MainTex"))
+                        .or_else(|| self.face_textures.get("eyebrow").cloned()),
                     None,
                     true,
                 ),
@@ -4119,7 +4121,9 @@ impl RigAssets {
                     find_char_me_color(&mat_clean, "Color", card.custom.face.eyeline_color),
                     skin_sub,
                     skin_sub,
-                    find_char_me_tex(&mat_clean, "MainTex").or_else(|| self.face_textures.get("eyeline_up").cloned()),
+                    ksox_path("eyelineover")
+                        .or_else(|| find_char_me_tex(&mat_clean, "MainTex"))
+                        .or_else(|| self.face_textures.get("eyeline_up").cloned()),
                     None,
                     true,
                 ),
